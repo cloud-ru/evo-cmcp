@@ -243,6 +243,13 @@
 | `redis_delete` | `evo redis delete` | удаляет | `cluster_id` | Delete a Managed Redis cluster by id AND its data. | Удалить кластер Redis вместе с данными (асинхронно) |
 | `redis_operation` | `evo redis operation` | нет | `operation_id` | Poll a Managed Redis async operation by id (from redis_create/redis_delete). | Состояние асинхронной операции Redis |
 
+## repo
+
+| Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
+|---|---|---|---|---|---|
+| `repo_list` | `evo repo list` | нет | — | List Git repositories in the active project. | Git-репозитории Repo в активном проекте |
+| `repo_get` | `evo repo get` | нет | `id` | Get Git repository metadata by UUID from repo_list. | Метаданные Git-репозитория Repo по UUID |
+
 ## s3
 
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
@@ -319,3 +326,12 @@
 | `vpc_routes` | `evo vpc routes` | нет | `vpc_id` | List static routes of a VPC (id, subnet, next_hop_type, status). | Статические маршруты VPC |
 | `vpc_route_create` | `evo vpc route-create` | да | `vpc_id`, `subnet`, `next_hop_vip_id` или `next_hop_vm_id` или `next_hop_magic_router_id` | Add a static route to a VPC (async). | Добавить статический маршрут в VPC (асинхронно) |
 | `vpc_route_delete` | `evo vpc route-delete` | удаляет | `vpc_id`, `route_id` | Delete a static route from a VPC by id (from vpc_routes) (async). | Удалить статический маршрут из VPC (асинхронно) |
+
+## workflow
+
+| Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
+|---|---|---|---|---|---|
+| `workflow_app_list` | `evo workflow app-list` | нет | — | List Workflow Studio applications in the active project. | Приложения Workflow Studio в активном проекте |
+| `workflow_app_get` | `evo workflow app-get` | нет | `id` | Get Workflow Studio application metadata and current status by UUID from workflow_app_list. | Метаданные и состояние приложения Workflow Studio |
+| `workflow_run_list` | `evo workflow run-list` | нет | — | List Workflow Studio pipeline runs in the active project (EDS API-key mode only). | Запуски пайплайнов Workflow Studio в активном проекте |
+| `workflow_run_get` | `evo workflow run-get` | нет | `id` | Get the status and metadata of a Workflow Studio run by UUID from workflow_run_list or an application. | Метаданные и состояние запуска Workflow Studio |

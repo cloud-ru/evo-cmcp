@@ -30,6 +30,8 @@ var treeGroupShortRU = map[string]string{
 	"kafka":       "Кластеры Managed Kafka",
 	"redis":       "Кластеры Managed Redis",
 	"ar":          "Artifact Registry: реестры образов и пакетов",
+	"repo":        "Repo: метаданные Git-репозиториев",
+	"workflow":    "Workflow Studio: приложения и запуски пайплайнов",
 	"ca":          "Container Apps: бессерверные контейнеры",
 	"billing":     "Биллинг: баланс, потребление, отчёт FinOps",
 	"audit":       "Журнал аудита: кто что сделал в проекте",

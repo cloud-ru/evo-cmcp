@@ -1431,6 +1431,13 @@ var toolsRU = map[string]toolRU{
 		},
 	},
 
+	"repo_list":         {Short: "Git-репозитории Repo в активном проекте"},
+	"repo_get":          {Short: "Метаданные Git-репозитория Repo по UUID"},
+	"workflow_app_list": {Short: "Приложения Workflow Studio в активном проекте"},
+	"workflow_app_get":  {Short: "Метаданные и состояние приложения Workflow Studio"},
+	"workflow_run_list": {Short: "Запуски пайплайнов Workflow Studio в активном проекте"},
+	"workflow_run_get":  {Short: "Метаданные и состояние запуска Workflow Studio"},
+
 	// ar
 	"ar_list": {
 		Short: "Реестры Artifact Registry проекта",

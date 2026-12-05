@@ -484,6 +484,34 @@ disk, image, vpc, k8s, pg, s3, secret, stack и другие. `--toolsets all` �
 сервер не отдаёт, помечен в карточке «not on this server». Карточка — не
 превью: согласие по-прежнему даётся на превью конкретного вызова.
 
+### Repo и Workflow Studio
+
+Группы `repo` и `workflow` добавляют чтение Git-репозиториев, приложений
+и запусков пайплайнов. Чтобы добавить их к стандартному набору:
+
+```sh
+evo --profile agent mcp --toolsets deploy,vm,vpc,disk,image,auth,repo,workflow
+```
+
+По умолчанию сервисы используют IAM-токен активного профиля evo. Учётной
+записи нужны роли чтения в соответствующих сервисах проекта. В режиме IAM
+Workflow Studio отдаёт приложения и запуск по ID через
+[публичный REST API](https://cloud.ru/docs/pipeline/ug/topics/api-ref).
+Для получения запуска используйте `run_id` приложения и `workflow_run_get`.
+`workflow_run_list` доступен в режиме EDS.
+
+Для явного выбора статического API-ключа задайте `EVO_REPO_AUTH=eds` для
+Repo или `EVO_WORKFLOW_AUTH=eds` для Workflow Studio в окружении процесса.
+Они независимы. Передайте `EDS_API_KEY` из хранилища секретов и укажите
+`EDS_PROJECT_ID`, равный UUID активного проекта evo. Режим использует
+контракт [EDS CLI](https://github.com/cloud-ru/evolution-devservices-cli).
+При отказе API режим авторизации автоматически не меняется.
+
+Для обоих режимов действует `--allow-project`; проект нельзя
+переопределить аргументами инструмента. Группы работают с `--read-only`
+и возвращают метаданные без ссылок с учётными данными, конфигурации
+запусков и логов.
+
 ## Только чтение: `--read-only`
 
 ```sh

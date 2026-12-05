@@ -556,6 +556,8 @@ var groupPrefixes = []struct{ prefix, group string }{
 	{"dns_", "dns"},
 	{"secret_", "secret"},
 	{"ar_", "ar"},
+	{"repo_", "repo"},
+	{"workflow_", "workflow"},
 	{"ca_", "ca"},
 	{"cert_", "cert"},
 	{"s3_", "s3"},
