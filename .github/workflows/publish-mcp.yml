@@ -1,0 +1,61 @@
+name: Публикация в MCP Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Опубликовать server.json после проверки
+        type: boolean
+        default: false
+
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  registry:
+    if: github.repository == 'cloud-ru/evo-cmcp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Проверить имя сервера, репозиторий и версию последнего релиза
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/server.json?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json' > server.json
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          jq -e --arg tag "$tag" '
+            .name == "io.github.cloud-ru/evo-cmcp" and
+            .repository.url == "https://github.com/cloud-ru/evo-cmcp" and
+            ("v" + .version) == $tag
+          ' server.json > /dev/null || {
+            echo "::error::Проверьте имя, репозиторий и соответствие версии в server.json последнему релизу $tag"
+            exit 1
+          }
+
+      - name: Скачать mcp-publisher и сверить SHA-256
+        env:
+          VERSION: v1.8.26
+          SHA256: 0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6
+        run: |
+          curl -fsSL --proto '=https' --retry 3 --connect-timeout 10 --max-time 60 \
+            -o publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/$VERSION/mcp-publisher_linux_amd64.tar.gz"
+          printf '%s  publisher.tar.gz\n' "$SHA256" | sha256sum --check -
+          tar -xzf publisher.tar.gz mcp-publisher
+
+      - name: Проверить server.json в MCP Registry
+        run: ./mcp-publisher validate server.json
+
+      - name: Войти через GitHub OIDC и опубликовать версию
+        if: inputs.publish
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json

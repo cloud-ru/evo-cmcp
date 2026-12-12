@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.cloud-ru/evo-cmcp",
+  "title": "Cloud.ru Evolution (evo CMCP)",
+  "description": "Консольная утилита и MCP-сервер для Cloud.ru Evolution.",
+  "repository": {
+    "url": "https://github.com/cloud-ru/evo-cmcp",
+    "source": "github"
+  },
+  "version": "1.9.2",
+  "websiteUrl": "https://github.com/cloud-ru/evo-cmcp#%D0%B1%D1%8B%D1%81%D1%82%D1%80%D0%BE%D0%B5-%D0%BF%D0%BE%D0%B4%D0%BA%D0%BB%D1%8E%D1%87%D0%B5%D0%BD%D0%B8%D0%B5",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/cloud-ru/evo-cmcp/main/assets/cloudru.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "180x180"
+      ]
+    }
+  ]
+}
