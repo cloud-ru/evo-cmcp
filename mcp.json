@@ -7,7 +7,7 @@
         "agent",
         "mcp",
         "--toolsets",
-        "deploy,vm,vpc,disk,image,auth"
+        "all"
       ]
     }
   }

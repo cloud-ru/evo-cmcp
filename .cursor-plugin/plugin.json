@@ -1,8 +1,8 @@
 {
   "name": "cloud.ru-evolution",
   "displayName": "Cloud.ru Evolution",
-  "version": "0.1.0",
-  "description": "Подключает MCP-сервер evo CMCP к Cursor для управления виртуальными машинами, сетями и дисками в Cloud.ru Evolution. Нужны установленная консольная утилита evo и профиль agent.",
+  "version": "0.2.0",
+  "description": "Подключает к Cursor все группы инструментов evo CMCP для работы с Cloud.ru Evolution, включая виртуальные машины, Kubernetes, базы данных и Object Storage. Нужны консольная утилита evo и профиль agent.",
   "author": {
     "name": "Cloud.ru"
   },
