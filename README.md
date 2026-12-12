@@ -1,6 +1,6 @@
 # evo CMCP — консольная утилита и MCP-сервер для Cloud.ru Evolution
 
-**evo CMCP** — командная строка и MCP-сервер для [Cloud.ru Evolution](https://cloud.ru).
+**evo CMCP** — консольная утилита и MCP-сервер для [Cloud.ru Evolution](https://cloud.ru).
 Один инструмент управляет облаком и для человека, и для AI-агента:
 виртуальные машины, диски, сети и балансировщики, DNS, Managed Kubernetes,
 PostgreSQL, Kafka, Redis, Object Storage, секреты и сертификаты, Artifact
@@ -21,6 +21,19 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
   агента.
 
   [Руководство пользователя](https://cdn.cloud.ru/docs/files/cmcp/evolution-cmcp-1.9.0-cloud.ru-v14.pdf)
+
+## Быстрое подключение
+
+**Впервые работаете с evo?** [Скопируйте промпт для AI-агента](https://github.com/cloud-ru/evo-cmcp/blob/main/docs/agent-setup.md).
+Агент проверит установку, при необходимости установит evo и поможет настроить доступ.
+
+**Уже установили evo и настроили профиль `agent`?** Если сервер ещё не подключён,
+выберите редактор и проверьте параметры перед подтверждением.
+
+[Подключить к Cursor](https://cursor.com/install-mcp?name=evo&config=eyJjb21tYW5kIjoiZXZvIiwiYXJncyI6WyItLXByb2ZpbGUiLCJhZ2VudCIsIm1jcCIsIi0tdG9vbHNldHMiLCJhbGwiXX0%3D) · [Подключить к VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522evo%2522%252C%2522type%2522%253A%2522stdio%2522%252C%2522command%2522%253A%2522evo%2522%252C%2522args%2522%253A%255B%2522--profile%2522%252C%2522agent%2522%252C%2522mcp%2522%252C%2522--toolsets%2522%252C%2522all%2522%255D%257D)
+
+Обе ссылки подключают все группы инструментов (`--toolsets all`).
+Редактор должен видеть команду `evo` в `PATH`.
 
 ## Возможности (v1.9.2)
 
