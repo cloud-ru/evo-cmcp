@@ -98,6 +98,8 @@ var treeGroupShort = map[string]string{
 	"kafka":       "Managed Kafka clusters",
 	"redis":       "Managed Redis clusters",
 	"ar":          "Artifact Registry: registries of images and packages",
+	"repo":        "Repo: read Git repository metadata",
+	"workflow":    "Workflow Studio: read applications and pipeline runs",
 	"ca":          "Container Apps: serverless containers",
 	"billing":     "Billing: balance, consumption, FinOps report",
 	"audit":       "Audit Logging: who did what in the project",

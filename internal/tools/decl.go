@@ -41,6 +41,9 @@ type Decl struct {
 	// k8s_add_addon with resolve_mode OVERWRITE replaces objects already in
 	// the cluster.
 	Destructive bool
+	// WorkflowEDSOnly marks a route that exists on the EDS public API
+	// but is not documented for the IAM endpoint.
+	WorkflowEDSOnly bool
 	// PartialConsent: the tool takes confirmed but needs it only for the
 	// calls this rule of its handler's gate says: k8s_kubectl for a command
 	// that is not a read (kubectlNeedsConsent), k8s_helm for install,
@@ -83,7 +86,10 @@ type Decl struct {
 	RU  toolRU
 }
 
-func init() { declareTexts() }
+func init() {
+	declareTexts()
+	declareDevServicesOps()
+}
 
 // declareTexts puts the command and the Russian description of each tool
 // into its declaration. A tool with neither is not added.
@@ -323,7 +329,14 @@ var decls = map[string]Decl{
 	"secret_create":      {Project: true, Created: created{arg: "path", lost: "secret_id", list: "secret_list", field: "secrets", delete: "secret_delete"}, CreateName: createName{args: []string{"path"}, what: "secret", whRU: "секрет"}, IDArgs: []idArg{{name: "kms_key_id", why: whyReference}}, NoCompletion: map[string]string{"path": "the path of a new secret: an existing one is refused"}},
 	"secret_add_version": {Project: true, Nameless: "a version of a secret that is there", Untrusted: untrustedAnswer{fields: []string{"version"}}},
 	"secret_delete":      {Project: true, Delete: deleteTarget{arg: "path", what: "secret", whRU: "секрет"}},
-	"ar_list":            {Project: true, Untrusted: untrustedAnswer{fields: []string{"registries"}}},
+	"repo_list":          {Project: true, Untrusted: untrustedAnswer{whole: true}},
+	"repo_get":           {Project: true, Untrusted: untrustedAnswer{whole: true}},
+	"workflow_app_list":  {Project: true, Untrusted: untrustedAnswer{whole: true}},
+	"workflow_app_get":   {Project: true, Untrusted: untrustedAnswer{whole: true}},
+	"workflow_run_list":  {Project: true, WorkflowEDSOnly: true, Untrusted: untrustedAnswer{whole: true}},
+	"workflow_run_get":   {Project: true, Untrusted: untrustedAnswer{whole: true}},
+
+	"ar_list": {Project: true, Untrusted: untrustedAnswer{fields: []string{"registries"}}},
 	// Artifact Registry: GET and DELETE /v1/registries/{id} take projectId
 	// (required by ar/openapi.yaml); the operations do not.
 	"ar_get":              {Project: true, IDArgs: []idArg{{name: "id", why: whyInProject}}, Untrusted: untrustedAnswer{whole: true}},

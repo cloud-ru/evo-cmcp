@@ -134,6 +134,8 @@ type Server struct {
 	// advertises when it is not every tool (relist).
 	listed  []Tool
 	enabled map[string]bool
+	// devServicesRestrictions are fixed at startup and independent of --toolsets.
+	devServicesRestrictions map[string]string
 
 	// readOnly: SetReadOnly was called. gated holds, per tool, the handler
 	// under its H11 gate: a restriction applied after SetReadOnly (those of
@@ -172,10 +174,17 @@ func New(factory EngineFactory, version string) *Server {
 	// The tools live in internal/tools, shared with the CLI; this package is
 	// only the transport.
 	for _, t := range s.reg.Tools() {
+		if reason := tools.DevServicesMCPRestriction(t); reason != "" {
+			if s.devServicesRestrictions == nil {
+				s.devServicesRestrictions = map[string]string{}
+			}
+			s.devServicesRestrictions[t.Name] = reason
+		}
 		s.tools = append(s.tools, Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema,
 			Annotations: annotations(t)})
 		s.handlers[t.Name] = toolHandler(t.Handler)
 	}
+	s.relist()
 	return s
 }
 
@@ -209,13 +218,13 @@ func (s *Server) ListTools() []Tool {
 func (s *Server) relist() {
 	s.listed = nil
 	s.reg.SetServed(nil)
-	if s.enabled == nil && !s.readOnly {
+	if s.enabled == nil && !s.readOnly && len(s.devServicesRestrictions) == 0 {
 		return
 	}
 	s.listed = []Tool{}
 	served := map[string]bool{}
 	for i, t := range s.reg.Tools() {
-		if (s.enabled != nil && !s.enabled[t.Name]) || (s.readOnly && tools.AlwaysNeedsConsent(t)) {
+		if (s.enabled != nil && !s.enabled[t.Name]) || (s.readOnly && tools.AlwaysNeedsConsent(t)) || s.devServicesRestrictions[t.Name] != "" {
 			continue
 		}
 		s.listed = append(s.listed, s.tools[i])
@@ -754,6 +763,9 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 		if _, exists := s.handlers[p.Name]; exists {
 			return s.fail(req, codeInvalidParams, "Unknown tool: "+p.Name+" (not in this server's --toolsets)")
 		}
+	}
+	if reason := s.devServicesRestrictions[p.Name]; reason != "" {
+		return s.fail(req, codeInvalidParams, "Unknown tool: "+p.Name+" ("+reason+")")
 	}
 	handler, ok := s.handlers[p.Name]
 	if !ok {

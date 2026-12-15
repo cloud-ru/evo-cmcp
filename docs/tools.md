@@ -243,6 +243,15 @@
 | `redis_delete` | `evo redis delete` | удаляет | `cluster_id` | Delete a Managed Redis cluster by id AND its data. | Удалить кластер Redis вместе с данными (асинхронно) |
 | `redis_operation` | `evo redis operation` | нет | `operation_id` | Poll a Managed Redis async operation by id (from redis_create/redis_delete). | Состояние асинхронной операции Redis |
 
+## repo
+
+| Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
+|---|---|---|---|---|---|
+| `repo_list` | `evo repo list` | нет | — | List Git repositories in the active project. | Git-репозитории Repo в активном проекте |
+| `repo_get` | `evo repo get` | нет | `id` | Get Git repository metadata by UUID from repo_list. | Метаданные Git-репозитория Repo по UUID |
+| `repo_create` | `evo repo create` | да | `name` | Create a Git repository in the active project. | Создать Git-репозиторий |
+| `repo_delete` | `evo repo delete` | удаляет | `id` | Permanently delete a Git repository by UUID. | Удалить Git-репозиторий |
+
 ## s3
 
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
@@ -319,3 +328,33 @@
 | `vpc_routes` | `evo vpc routes` | нет | `vpc_id` | List static routes of a VPC (id, subnet, next_hop_type, status). | Статические маршруты VPC |
 | `vpc_route_create` | `evo vpc route-create` | да | `vpc_id`, `subnet`, `next_hop_vip_id` или `next_hop_vm_id` или `next_hop_magic_router_id` | Add a static route to a VPC (async). | Добавить статический маршрут в VPC (асинхронно) |
 | `vpc_route_delete` | `evo vpc route-delete` | удаляет | `vpc_id`, `route_id` | Delete a static route from a VPC by id (from vpc_routes) (async). | Удалить статический маршрут из VPC (асинхронно) |
+
+## workflow
+
+| Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
+|---|---|---|---|---|---|
+| `workflow_app_list` | `evo workflow app-list` | нет | — | List Workflow Studio applications in the active project. | Приложения Workflow Studio в активном проекте |
+| `workflow_app_get` | `evo workflow app-get` | нет | `id` | Get Workflow Studio application metadata and current status by UUID from workflow_app_list. | Метаданные и состояние приложения Workflow Studio |
+| `workflow_run_list` | `evo workflow run-list` | нет | — | List Workflow Studio pipeline runs in the active project (EDS API-key mode only). | Запуски пайплайнов Workflow Studio в активном проекте |
+| `workflow_run_get` | `evo workflow run-get` | нет | `id` | Get the status and metadata of a Workflow Studio run by UUID from workflow_run_list or an application. | Метаданные и состояние запуска Workflow Studio |
+| `workflow_app_create` | `evo workflow app-create` | да | `name`, `branch`, `repository_id` | Create an application from a Repo repository in the active project. | Создать приложение Workflow Studio |
+| `workflow_app_update` | `evo workflow app-update` | да | `branch`, `id` | Update a Workflow Studio application's branch, name, space or port. | Изменить приложение Workflow Studio |
+| `workflow_app_delete` | `evo workflow app-delete` | удаляет | `id` | Delete a Workflow Studio application by UUID. | Удалить приложение Workflow Studio |
+| `workflow_app_deploy` | `evo workflow app-deploy` | да | `id` | Start deployment and publication of a Workflow Studio application. | Опубликовать приложение Workflow Studio |
+| `workflow_app_deployments` | `evo workflow app-deployments` | нет | `id` | List deployment metadata for a Workflow Studio application. | Список развёртываний приложения |
+| `workflow_space_list` | `evo workflow space-list` | нет | — | List Workflow Studio application spaces (EDS mode). | Список пространств Workflow Studio |
+| `workflow_space_get` | `evo workflow space-get` | нет | `id` | Read Workflow Studio application-space metadata (EDS mode). | Получить пространство Workflow Studio |
+| `workflow_space_create` | `evo workflow space-create` | да | `name` | Create a Workflow Studio application space (EDS mode). | Создать пространство Workflow Studio |
+| `workflow_space_update` | `evo workflow space-update` | да | `name`, `id` | Rename a Workflow Studio application space (EDS mode). | Переименовать пространство Workflow Studio |
+| `workflow_space_delete` | `evo workflow space-delete` | удаляет | `id` | Delete a Workflow Studio application space (EDS mode). | Удалить пространство Workflow Studio |
+| `workflow_pipeline_list` | `evo workflow pipeline-list` | нет | — | List pipeline metadata (EDS mode). | Список пайплайнов Workflow Studio |
+| `workflow_pipeline_get` | `evo workflow pipeline-get` | нет | `id` | Read pipeline metadata (EDS mode). | Получить пайплайн Workflow Studio |
+| `workflow_pipeline_run` | `evo workflow pipeline-run` | да | `branch`, `pipeline_id` | Start a Workflow Studio pipeline on the given branch. | Запустить пайплайн Workflow Studio |
+| `workflow_run_stop` | `evo workflow run-stop` | удаляет | `id` | Stop a Workflow Studio pipeline run. | Остановить запуск Workflow Studio |
+| `workflow_variable_list` | `evo workflow variable-list` | нет | `pipeline_id` | List pipeline variable names only (EDS mode). | Имена переменных пайплайна |
+| `workflow_variable_create` | `evo workflow variable-create` | да | `name`, `value`, `pipeline_id` | Create a non-secret pipeline variable (EDS mode). | Создать переменную пайплайна |
+| `workflow_variable_update` | `evo workflow variable-update` | удаляет | `name`, `value`, `pipeline_id` | Replace the value of a non-secret pipeline variable (EDS mode). | Изменить переменную пайплайна |
+| `workflow_variable_delete` | `evo workflow variable-delete` | удаляет | `name`, `pipeline_id` | Delete a pipeline variable by name (EDS mode). | Удалить переменную пайплайна |
+| `workflow_job_list` | `evo workflow job-list` | нет | `run_id` | List Workflow Studio jobs for a run (EDS mode). | Список заданий запуска |
+| `workflow_job_get` | `evo workflow job-get` | нет | `id` | Read Workflow Studio job metadata (EDS mode). | Получить задание Workflow Studio |
+| `workflow_job_stop` | `evo workflow job-stop` | удаляет | `id` | Stop a running Workflow Studio job (EDS mode). | Остановить задание Workflow Studio |

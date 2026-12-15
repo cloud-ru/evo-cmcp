@@ -227,11 +227,17 @@ var cliSpecs = map[string]CLISpec{
 	"redis_operation": {Group: "redis", Verb: "operation", Args: []string{"operation_id"}},
 
 	// ar
-	"ar_list":      {Group: "ar", Verb: "list"},
-	"ar_get":       {Group: "ar", Verb: "get", Args: []string{"id"}},
-	"ar_create":    {Group: "ar", Verb: "create", Args: []string{"name"}},
-	"ar_delete":    {Group: "ar", Verb: "delete", Args: []string{"id"}},
-	"ar_operation": {Group: "ar", Verb: "operation", Args: []string{"operation_id"}},
+	"ar_list":           {Group: "ar", Verb: "list"},
+	"repo_list":         {Group: "repo", Verb: "list", Columns: []string{"id", "name", "type", "visibility_level"}},
+	"repo_get":          {Group: "repo", Verb: "get", Args: []string{"id"}},
+	"workflow_app_list": {Group: "workflow", Verb: "app-list", Columns: []string{"id", "name", "status", "branch"}},
+	"workflow_app_get":  {Group: "workflow", Verb: "app-get", Args: []string{"id"}},
+	"workflow_run_list": {Group: "workflow", Verb: "run-list", Columns: []string{"id", "status", "branch", "created_at"}},
+	"workflow_run_get":  {Group: "workflow", Verb: "run-get", Args: []string{"id"}},
+	"ar_get":            {Group: "ar", Verb: "get", Args: []string{"id"}},
+	"ar_create":         {Group: "ar", Verb: "create", Args: []string{"name"}},
+	"ar_delete":         {Group: "ar", Verb: "delete", Args: []string{"id"}},
+	"ar_operation":      {Group: "ar", Verb: "operation", Args: []string{"operation_id"}},
 
 	// ca
 	"ca_list":   {Group: "ca", Verb: "list"},
