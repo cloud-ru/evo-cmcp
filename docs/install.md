@@ -28,18 +28,18 @@ evo version
 4. сверяет sha256 архива и кладёт бинарь в `~/.local/bin` (под root — в
    `/usr/local/bin`); если каталога нет в `PATH`, подскажет строку для профиля
    оболочки.
-5. ставит автодополнение по Tab туда, где оболочка находит его сама: fish —
-   `~/.config/fish/completions/evo.fish`, bash —
-   `~/.local/share/bash-completion/completions/evo` (нужен пакет
-   bash-completion), zsh — каталог из `$fpath` в домашнем каталоге, если он
-   там есть. Если такого каталога нет (так на macOS по умолчанию), `_evo`
-   ложится в `~/.local/share/zsh/site-functions` (или
+5. ставит автодополнение по Tab для установленных в `PATH` оболочек туда, где
+   оболочка находит его сама: fish — `~/.config/fish/completions/evo.fish`,
+   bash — `~/.local/share/bash-completion/completions/evo` (если установлен
+   пакет `bash-completion`), zsh — свой каталог zsh из `$fpath` в домашнем
+   каталоге, если он там есть. Если такого каталога нет (так на macOS по
+   умолчанию), `_evo` ложится в `~/.local/share/zsh/site-functions` (или
    `$XDG_DATA_HOME/zsh/site-functions`), а в конец `~/.zshrc` дописывается
    блок, который добавляет этот каталог в `$fpath` и подключает `_evo`:
 
    ```zsh
    # >>> evo: автодополнение (install.sh; убрать: install.sh --uninstall; не трогать: EVO_ZSHRC=0) >>>
-   fpath=("$HOME/.local/share/zsh/site-functions" $fpath)
+   fpath=("$HOME"'/.local/share/zsh/site-functions' $fpath)
    if (( $+functions[compdef] )); then autoload -Uz _evo && compdef _evo evo; else autoload -Uz compinit && compinit; fi
    # <<< evo <<<
    ```
@@ -53,8 +53,9 @@ evo version
    называет её путь и завершается с ошибкой. Если конечная метка блока
    стёрта, скрипт файл не трогает (ни установка, ни `--uninstall`) и просит
    убрать строки блока вручную.
-   Не трогать `~/.zshrc` — `EVO_ZSHRC=0`: тогда скрипт печатает эти строки,
-   и вы добавляете их сами. Убрать — `install.sh --uninstall` (блок уходит
+   Если `~/.zshrc` — символьная ссылка на внешнюю конфигурацию или задано
+   `EVO_ZSHRC=0`, скрипт не меняет ни ссылку, ни целевой файл, а печатает эти
+   строки, и вы добавляете их сами. Убрать — `install.sh --uninstall` (блок уходит
    вместе с пустой строкой перед ним, файл становится прежним) или вручную:
    удалить строки между метками. Для PowerShell скрипт печатает строку для
    профиля. Выбор стрелками в zsh скрипт автодополнения evo включает сам —
@@ -64,7 +65,7 @@ evo version
 
 | Переменная | Что задаёт | По умолчанию |
 |---|---|---|
-| `CLOUDRU_VM_VERSION` | тег релиза, например `v1.9.2` | последний стабильный; pre-release (`-rc.N`) надо назвать явно |
+| `CLOUDRU_VM_VERSION` | тег релиза, например `v1.9.0` | последний стабильный; pre-release (`-rc.N`) надо назвать явно |
 | `INSTALL_DIR` | каталог для бинаря | `~/.local/bin`, под root `/usr/local/bin` |
 | `CLOUDRU_VM_BASE_URL` | откуда качать вместо GitHub (зеркало); ожидается `<base>/<тег>/<файл>` | GitHub Releases |
 | `EVO_ZSHRC` | `0` — не дописывать блок автодополнения в `~/.zshrc`, а напечатать его строки (шаг 5) | блок дописывается, если оболочка — zsh и в `$fpath` нет каталога в домашнем |
@@ -72,7 +73,7 @@ evo version
 ```sh
 # конкретная версия, в свой каталог
 curl -fsSL https://raw.githubusercontent.com/cloud-ru/evo-cmcp/main/install.sh \
-  | CLOUDRU_VM_VERSION=v1.9.2 INSTALL_DIR="$HOME/bin" sh
+  | CLOUDRU_VM_VERSION=v1.9.0 INSTALL_DIR="$HOME/bin" sh
 ```
 
 Без `CLOUDRU_VM_VERSION` скрипт ставит последний стабильный релиз; кандидаты
@@ -114,7 +115,7 @@ curl -fsSL https://raw.githubusercontent.com/cloud-ru/evo-cmcp/main/install.sh |
 
 ```sh
 # OS: linux | darwin; ARCH: amd64 | arm64
-V=1.9.2; OS=linux; ARCH=amd64
+V=1.3.0; OS=linux; ARCH=amd64
 base=https://github.com/cloud-ru/evo-cmcp/releases/download/v$V
 curl -fLO "$base/evo_${V}_${OS}_${ARCH}.tar.gz"
 curl -fLO "$base/checksums.txt"
@@ -139,8 +140,8 @@ v2.0, см. [rename.md](rename.md)). Нужен он,
    `checksums.txt`:
 
    ```powershell
-   (Get-FileHash .\evo_1.9.2_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
-   Select-String -Path .\checksums.txt -Pattern 'windows_amd64\.zip$'
+   (Get-FileHash .\evo_1.3.0_windows_amd64.zip -Algorithm SHA256).Hash.ToLower()
+   Select-String -Path .\checksums.txt -Pattern windows_amd64
    ```
 
 3. Распакуйте `evo.exe`, например, в `%LOCALAPPDATA%\Programs\evo`
@@ -169,7 +170,7 @@ v2.0, см. [rename.md](rename.md)). Нужен он,
 Rekor. Ключей у проекта нет — проверяется *кто* подписал (identity workflow).
 
 ```sh
-V=v1.9.2
+V=v1.9.0
 cosign verify-blob --bundle checksums.txt.sigstore.json \
   --certificate-identity "https://github.com/shatim-ops/evo-cli/.github/workflows/release.yml@refs/tags/$V" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -287,5 +288,5 @@ git clone https://github.com/cloud-ru/evo-cmcp && cd evo-cmcp
 go build -o bin/evo ./cmd/evo
 ```
 
-Нужен Go версии из `go.mod` (CI собирает на Go 1.26.11). `evo version`
+Нужен Go версии из `go.mod` (CI собирает на Go 1.26.10). `evo version`
 у такой сборки показывает версию модуля и коммит из данных VCS.

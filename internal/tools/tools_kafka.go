@@ -47,8 +47,8 @@ func specStorage(args map[string]any, arg string, spec map[string]any, def int) 
 		return def, nil
 	case storage < least:
 		id, _ := spec["id"].(string)
-		return 0, usageErr("%s %d is below the minimum of specification %s: %d GB",
-			"%s %d меньше минимума спецификации %s: %d ГБ", arg, storage, id, least)
+		return 0, usageErr("%s is below the minimum of specification %s: %d GB",
+			"%s меньше минимума спецификации %s: %d ГБ", arg, id, least)
 	}
 	return storage, nil
 }
@@ -139,9 +139,6 @@ func everyZoneClosed(zones []*provision.AvailabilityZone) error {
 		i18n.T("Pass 'zone' once a zone takes new resources: list_zones (evo vm zones) shows them.", "Передайте 'zone', когда зона снова примет новые ресурсы: их показывает list_zones (evo vm zones)."))
 }
 
-// subnetMissingError is "no subnet of the project in this zone". The plan
-// answers it with missing=subnet_id so the CLI words the hint with
-// --subnet-id (G130-27); CLIError.Details are not used.
 type subnetMissingError struct{ error }
 
 func (e *subnetMissingError) Unwrap() error { return e.error }
@@ -170,7 +167,6 @@ func dbaasSubnet(ctx context.Context, eng *engine.Engine, subnetArg string) (sub
 	if err != nil {
 		return "", "", "", "", err
 	}
-
 	if cerr := provision.ClosedZoneError(zones, zoneID); cerr != nil {
 		return "", "", "", "", cerr
 	}
@@ -202,7 +198,6 @@ func pickDBaaSSubnet(ctx context.Context, eng *engine.Engine, subnetArg string, 
 			}
 		}
 		if picked == nil && len(subs) > 0 {
-
 			ids := make([]string, len(subs))
 			for i, sn := range subs {
 				ids[i] = sn.ID
@@ -248,16 +243,24 @@ func pickDBaaSSubnet(ctx context.Context, eng *engine.Engine, subnetArg string, 
 	return picked.ID, picked.Name, picked.AvailabilityZoneID, zoneName(picked.AvailabilityZoneID), nil
 }
 
+func kafkaClientForEngine(ctx context.Context, eng *engine.Engine) (*dbaas.Client, error) {
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return dbaas.New(tok.Value, eng.Config.ProjectID, kafkaHost), nil
+}
+
 func (s *Registry) kafkaClientEng(ctx context.Context) (*dbaas.Client, *engine.Engine, error) {
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	tok, err := eng.Auth.Token(ctx)
+	cli, err := kafkaClientForEngine(ctx, eng)
 	if err != nil {
 		return nil, nil, err
 	}
-	return dbaas.New(tok.Value, eng.Config.ProjectID, kafkaHost), eng, nil
+	return cli, eng, nil
 }
 
 func kafkaQuery() url.Values {
@@ -322,9 +325,14 @@ func (s *Registry) handleKafkaSpecs(ctx context.Context, args map[string]any) (s
 		return errResult(err), true
 	}
 	versionID := stringArg(args, "version_id")
-	if versionID == "" {
-		if vers, e := cli.ListVersions(ctx, kafkaQuery()); e == nil && len(vers) > 0 {
-			versionID, _ = vers[len(vers)-1]["id"].(string)
+	versionName := ""
+	if vers, e := cli.ListVersions(ctx, kafkaQuery()); e == nil && len(vers) > 0 {
+		if versionID == "" {
+			last := vers[len(vers)-1]
+			versionID, _ = last["id"].(string)
+			versionName, _ = last["name"].(string)
+		} else {
+			versionName = dbaasVersionName(vers, versionID)
 		}
 	}
 	zoneID, zone, err := dbaasZone(ctx, eng, stringArg(args, "zone"))
@@ -337,6 +345,9 @@ func (s *Registry) handleKafkaSpecs(ctx context.Context, args map[string]any) (s
 	}
 	out, trunc := compactSpecs(items, specMenuCap)
 	res := map[string]any{"resolved_version_id": versionID, "availability_zone": zone, "specifications": out}
+	if versionName != "" {
+		res["resolved_version_name"] = versionName
+	}
 	if trunc > 0 {
 		res["specifications_truncated"] = trunc
 	}
@@ -348,8 +359,8 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 	if name == "" {
 		return nil, usageErr("'name' is required (2-63 chars)", "нужен 'name' (2–63 символа)")
 	}
-	if b := pgInt(args, "brokers", 0); b < 0 {
-		return nil, usageErr("brokers %d: at least 1", "brokers %d: нужен хотя бы 1", b)
+	if err := checkPositiveIntArgs(args, "cpu", "ram", "brokers", "storage_gib"); err != nil {
+		return nil, err
 	}
 	cli, eng, err := s.kafkaClientEng(ctx)
 	if err != nil {
@@ -360,13 +371,12 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		return nil, fmt.Errorf(i18n.T("check the name is free: list clusters: %w", "проверка, что имя свободно: список кластеров: %w"), err)
 	}
 	if id, st, ok := takenName(existing, name); ok {
-		return answered(nameTakenResult(i18n.T("Kafka cluster", "кластер Kafka"), name, id, st, "kafka_get cluster_id="+id)), nil
+		return answered(nameTakenResult(i18n.T("Kafka cluster", "кластер Kafka"), name, id, st, "kafka_get cluster_id="+quoteCloud(id))), nil
 	}
 
 	versionID := stringArg(args, "version_id")
 	vers, e := cli.ListVersions(ctx, kafkaQuery())
 	if versionID != "" {
-
 		if e == nil {
 			if err := notInCatalogue(i18n.T("Kafka version", "версии Kafka"), versionID, listed(vers, "id"), "kafka_versions"); err != nil {
 				return nil, err
@@ -402,7 +412,9 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		}
 		return answered(needSpecResult("kafka_specs", specArg, cpu, ram, out)), nil
 	}
+	versionName := dbaasVersionName(vers, versionID)
 	specID, _ := spec["id"].(string)
+	specName, _ := spec["name"].(string)
 
 	storage, err := specStorage(args, "storage_gib", spec, 40)
 	if err != nil {
@@ -417,10 +429,13 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		"cpu": spec["cpu"], "memory_gb": spec["memory"], "storage_gib": storage, "brokers": brokers, "subnet_id": subnetID,
 		"availability_zone": zone, "ui_enabled": boolArg(args, "ui_enabled", false),
 		"cruise_control_enabled": false, "cruise_control_rebalance_auto_enabled": false,
-		// evo sends no controller_spec: by the spec of 10.11 every host is
-		// then a broker and a controller, and the mode cannot be changed
-		// after the creation — the preview names it (axis 4).
 		"controllers": "combined"}
+	if versionName != "" {
+		willCreate["version_name"] = versionName
+	}
+	if specName != "" {
+		willCreate["specification_name"] = specName
+	}
 	if subnetName != "" {
 		willCreate["subnet_name"] = subnetName
 	}
@@ -428,7 +443,7 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		"kafka_create создаёт ПЛАТНЫЙ кластер Managed Kafka (асинхронно, несколько минут)."),
 		"will_create": willCreate,
 		"preview": willPreview(engine.ResourceKafka, name, zone, willCreate,
-			[]string{"version_id", "cpu", "memory_gb", "storage_gib", "brokers", "subnet_id", "subnet_name", "ui_enabled",
+			[]string{"version_id", "version_name", "specification_id", "specification_name", "cpu", "memory_gb", "storage_gib", "brokers", "subnet_id", "subnet_name", "ui_enabled",
 				"cruise_control_enabled", "cruise_control_rebalance_auto_enabled", "controllers"}, brokersNote)}
 	if brokersNote != "" {
 		out["warning"] = brokersNote
@@ -455,10 +470,21 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		}
 		out := map[string]any{"status": "creating", "operation_id": op.ID, "cluster_id": op.ResourceID,
 			"created": willCreate, "note": i18n.T("Async (~minutes). Poll kafka_operation(operation_id); then kafka_get for status READY + kafka_hosts.",
-				fmt.Sprintf("Асинхронно (несколько минут). Ход: evo kafka operation %s; %s — до статуса READY и kafka_hosts.", quoteCloud(op.ID), clusterReadRU("kafka", op.ResourceID)))}
+				fmt.Sprintf("Асинхронно (несколько минут). %s; %s — до статуса READY и kafka_hosts.", cliOpHintRU("kafka", op.ID), clusterReadRU("kafka", op.ResourceID)))}
 		s.goingOn(ctx, out, "kafka_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false
 	}}, nil
+}
+
+// dbaasVersionName returns the display name of version id in vers, or "".
+func dbaasVersionName(vers []map[string]any, id string) string {
+	for _, v := range vers {
+		if vid, _ := v["id"].(string); vid == id {
+			name, _ := v["name"].(string)
+			return name
+		}
+	}
+	return ""
 }
 
 func kafkaBrokers(arg int, spec map[string]any) (brokers int, note string, err error) {
@@ -473,10 +499,10 @@ func kafkaBrokers(arg int, spec map[string]any) (brokers int, note string, err e
 			"brokers: 1 (спецификация не задаёт минимума): единственный брокер хранит одну копию каждой партиции и останавливается при любом сбое брокера. Для кластера с репликацией передайте brokers=3.")
 	}
 	if minB > 0 && brokers < minB {
-		return 0, "", fmt.Errorf(i18n.T("brokers %d: this specification takes at least %d", "brokers %d: для этой конфигурации нужно не меньше %d"), brokers, minB)
+		return 0, "", fmt.Errorf(i18n.T("brokers: this specification takes at least %d", "brokers: для этой конфигурации нужно не меньше %d"), minB)
 	}
 	if maxB > 0 && brokers > maxB {
-		return 0, "", fmt.Errorf(i18n.T("brokers %d: this specification takes at most %d", "brokers %d: для этой конфигурации можно не больше %d"), brokers, maxB)
+		return 0, "", fmt.Errorf(i18n.T("brokers: this specification takes at most %d", "brokers: для этой конфигурации можно не больше %d"), maxB)
 	}
 	return brokers, note, nil
 }
@@ -496,9 +522,7 @@ func (s *Registry) planKafkaDelete(ctx context.Context, args map[string]any) (*P
 		func(ctx context.Context) (string, bool) {
 			op, err := cli.DeleteCluster(ctx, id)
 			if err != nil {
-				if msg := fmt.Sprintf("delete cluster: %v", err); strings.Contains(msg, "API 500") {
-					// Cloud.ru answers 500 to the delete of a cluster still being
-					// created (register DB-17) and of a FAILED one (G13-19).
+				if msg := i18n.Tf("delete cluster: %v", "удаление кластера: %v", err); strings.Contains(msg, "API 500") {
 					return errResult(clierrors.New(clierrors.CodeAPIError, msg, i18n.T(
 						"Cloud.ru refuses to delete a cluster still being created or in FAILED. Still being created (DEPLOYING): wait until kafka_get shows it READY, then call kafka_delete again. In FAILED: ",
 						"Cloud.ru не удаляет кластер, который ещё создаётся или в FAILED. Ещё создаётся (DEPLOYING): дождитесь READY в kafka_get и повторите kafka_delete. В FAILED: ")+engine.FailedDeleteNote(id))), true
@@ -521,9 +545,26 @@ func (s *Registry) handleKafkaOperation(ctx context.Context, args map[string]any
 	return s.operation(ctx, "kafka_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
 }
 
+// cliOpHintRU formats the Russian CLI polling hint for an operation id:
+// single-quoted when the id can be passed verbatim in a shell, otherwise a
+// diagnostic quoted id with a safe list/console path.
+func cliOpHintRU(svc, opID string) string {
+	if q, ok := shellQuoteCLI(opID); ok {
+		return "Ход: evo " + svc + " operation " + q
+	}
+	return fmt.Sprintf("Ход: операция %s (ID содержит небезопасные для команды символы — найдите кластер через evo %s list или в консоли Cloud.ru)", quoteCloud(opID), svc)
+}
+
+// clusterReadRU is the read of a new cluster of service svc (kafka, redis)
+// a Russian note names: «evo <svc> get '<id>'», or — when the cloud
+// answered the create without the cluster's id or with non-printable runes —
+// the list that finds it by name, as pg_create says (N-07).
 func clusterReadRU(svc, id string) string {
 	if id == "" {
 		return "id кластера по имени покажет evo " + svc + " list, затем evo " + svc + " get <id>"
 	}
-	return "затем evo " + svc + " get " + quoteCloud(id)
+	if q, ok := shellQuoteCLI(id); ok {
+		return "затем evo " + svc + " get " + q
+	}
+	return fmt.Sprintf("ID кластера %s содержит небезопасные для команды символы — найдите его через evo %s list или в консоли Cloud.ru", quoteCloud(id), svc)
 }

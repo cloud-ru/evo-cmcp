@@ -36,6 +36,9 @@ type Config struct {
 	Tell func(line string)
 	// Wait bounds the time from the start to the person's choice.
 	Wait time.Duration
+	// PreviewRoleTimeout bounds the best-effort read of existing service-account
+	// roles before showing the consent page. Zero uses defaultPreviewRoleTimeout.
+	PreviewRoleTimeout time.Duration
 	// LockPath is the lock of the one evo login of this computer; "" takes
 	// none.
 	LockPath string
@@ -54,10 +57,11 @@ func Default(say func(message, url string), open func(string) error) Config {
 		OrgBase: "https://organization.api.cloud.ru", AdminBase: "", KeyToken: auth.IAMEndpoint,
 		HTTP:  &http.Client{Timeout: 30 * time.Second, Transport: httpretry.UserAgent(nil), CheckRedirect: noRedirects},
 		Ports: auth.LoginRedirectPorts[:], Open: open, Say: say,
-		Wait:     5 * time.Minute,
-		Now:      clock.Now,
-		LockPath: filepath.Join(config.Dir(), "login.lock"),
-		Remote:   os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "",
+		Wait:               5 * time.Minute,
+		PreviewRoleTimeout: defaultPreviewRoleTimeout,
+		Now:                clock.Now,
+		LockPath:           filepath.Join(config.Dir(), "login.lock"),
+		Remote:             os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "",
 	}
 }
 

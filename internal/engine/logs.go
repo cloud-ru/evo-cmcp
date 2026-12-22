@@ -6,11 +6,11 @@ package engine
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/cloud-ru/evo-cmcp/internal/deploy"
 	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
 )
 
 // LogsOptions holds parameters for the logs command.
@@ -18,18 +18,27 @@ type LogsOptions struct {
 	Service string // specific service name (empty = all)
 	Tail    int    // number of lines (0 = all)
 	Follow  bool   // live tail
+	Until   time.Time
 }
 
 // Logs retrieves container logs from the deployed VM.
-func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
+func (e *Engine) Logs(ctx context.Context, opts LogsOptions) (err error) {
+	// Surface an identity conflict even if the cloud adapter wrapped it
+	// in a provisioning error while reading the VM or its floating IP.
+	defer func() {
+		if binding, fatal := AsAmbiguousFIPBinding(err); fatal {
+			err = binding
+		}
+	}()
+	e.until = opts.Until
+	defer func() { e.until = time.Time{} }()
 	if opts.Tail < 0 {
 		return clerrors.New(clerrors.CodeUsage,
-			i18n.Tf("tail must be 0 or more, got %d", "tail должен быть 0 или больше, передано %d", opts.Tail),
+			i18n.T("tail must be 0 or more", "tail должен быть 0 или больше"),
 			i18n.T("tail is the number of last lines; 0 shows the whole log.",
 				"tail — число последних строк; 0 — весь журнал."))
 	}
-	statePath := state.DefaultPath(e.StateDir)
-	stateFile, err := state.Read(statePath)
+	stateFile, err := e.ReadDeploymentView()
 	if err != nil {
 		return err
 	}
@@ -41,6 +50,11 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 			deployFirst())
 	}
 	if err := deployUnfinished(active); err != nil {
+		return err
+	}
+
+	// Validate the local SSH key before any auth token exchange or cloud reads.
+	if err := e.EnsureSSHKey(); err != nil {
 		return err
 	}
 
@@ -59,9 +73,22 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 	if err != nil {
 		return err
 	}
-
-	if err := e.EnsureSSHKey(); err != nil {
+	if err := e.verifyVMPrimaryInterface(ctx, active, false); err != nil {
 		return err
+	}
+
+	// Never start a first SSH connection without a stored host-key fingerprint
+	// until current structural floating IP ownership is confirmed for this VM.
+	if active.SSHHostKeyFingerprint == "" || active.FloatingIPUnconfirmed {
+		if active.FloatingIPID != "" {
+			if err := e.verifyHeldFIPReadOnly(ctx, active.FloatingIPID, active.VMID, active.VMIP); err != nil {
+				return err
+			}
+		} else {
+			if _, err := e.verifyVMIPReadOnly(ctx, active.VMID, active.VMIP); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Connect via SSH.

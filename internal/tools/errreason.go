@@ -19,8 +19,10 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
+	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 	"github.com/cloud-ru/evo-cmcp/internal/intent"
+	"github.com/cloud-ru/evo-cmcp/internal/pager"
 	"github.com/cloud-ru/evo-cmcp/internal/provision"
 )
 
@@ -50,8 +52,10 @@ const statusClientClosed = 499
 func uncodedReason(err error, fields map[string]any) string {
 	answer := strings.ToLower(toJSON(fields) + " " + err.Error())
 	notFound := strings.Contains(answer, "not found") || strings.Contains(answer, "не найден")
+	if httpretry.RouteNotFound(err) || pager.IsIncomplete(err) {
+		return clierrors.CodeAPIError
+	}
 	if st := apiStatus(err); st != 0 {
-
 		switch {
 		case st == http.StatusNotFound:
 			return clierrors.CodeNotFound
@@ -77,7 +81,6 @@ func uncodedReason(err error, fields map[string]any) string {
 		}
 		return clierrors.CodeAPIError
 	}
-
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
 	if (stderrors.As(err, &syntaxErr) || stderrors.As(err, &typeErr)) && parseAnswerRE.MatchString(answer) {
@@ -113,12 +116,14 @@ func uncodedHint(err error, reason string) string {
 		case http.StatusUnauthorized:
 			return clierrors.TokenRejectedHint()
 		case http.StatusForbidden:
-
+			// Object Storage is reached with keys of its own (Ц-3).
 			var se minio.ErrorResponse
 			if stderrors.As(err, &se) {
 				return clierrors.S3AccessHint()
 			}
 			return clierrors.NoRoleHint()
+		case http.StatusRequestTimeout:
+			return clierrors.RequestTimeoutHint()
 		}
 	}
 	return ""
@@ -131,8 +136,10 @@ var apiStatusRE = regexp.MustCompile(`\b(?:API|HTTP):? ([1-5][0-9]{2})\b|\b(?:AP
 
 var parseAnswerRE = regexp.MustCompile(`\bparse [a-z_ ]+: |(?:^|[\s(:])разбор [\p{Cyrillic}a-z_ ]+: `)
 
-// operationFailedRE is an asynchronous operation the cloud reported failed.
-var operationFailedRE = regexp.MustCompile(`\boperation\b[^"]*\bfailed\b`)
+// operationFailedRE is an asynchronous operation the cloud reported failed
+// ("operation ... failed", or "операция ... завершилась ошибкой" in the
+// Russian CLI; RE2's \b does not see Cyrillic).
+var operationFailedRE = regexp.MustCompile(`\boperation\b[^"]*\bfailed\b|(?:^|[\s(:])операция[^"]*завершилась ошибкой(?:$|[\s,.):;])`)
 
 // definiteRefusal reports whether err is an answer of the API that says
 // the request was not carried out (intent.DefiniteRefusal). Anything else
@@ -149,6 +156,13 @@ var bareServiceStatus = regexp.MustCompile(`^(?:[A-Za-z0-9_.-]+ API(?:: HTTP)?|H
 
 // apiStatus is the HTTP status of the API answer behind err, 0 without one.
 func apiStatus(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ce *clierrors.CloudError
+	if stderrors.As(err, &ce) && ce.Status != 0 {
+		return ce.Status
+	}
 	if st := provision.HTTPStatus(err); st != 0 {
 		return st
 	}
@@ -165,6 +179,19 @@ func apiStatus(err error) int {
 		return n
 	}
 	return 0
+}
+
+// isTypedLocalTimeout reports whether err represents a local transport or
+// deadline timeout with no HTTP response from the server.
+func isTypedLocalTimeout(err error) bool {
+	if err == nil || apiStatus(err) != 0 {
+		return false
+	}
+	if stderrors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return stderrors.As(err, &netErr) && netErr.Timeout()
 }
 
 // unreachable reports an error without an answer from the API: the

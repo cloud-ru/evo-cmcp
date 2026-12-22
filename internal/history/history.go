@@ -5,15 +5,17 @@ package history
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/cloud-ru/evo-cmcp/internal/config"
+	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 	"github.com/cloud-ru/evo-cmcp/internal/state"
 )
 
@@ -22,8 +24,7 @@ const (
 	// Created: the call made a resource; ResourceID names it.
 	Created = "created"
 	// Deleted: the call removed the resource.
-	Deleted = "deleted"
-
+	Deleted        = "deleted"
 	AlreadyDeleted = "already_deleted"
 	// Changed: the call changed a resource that was there and is there
 	// after it — a reboot, a resize, a rule of a group.
@@ -81,8 +82,7 @@ const Format = 1
 type Line struct {
 	CreateReceipt bool `json:"create_receipt,omitempty"`
 	// Format is the form of the line (Format); Append sets it.
-	Format int `json:"format"`
-
+	Format    int    `json:"format"`
 	Time      string `json:"time"`
 	Tool      string `json:"tool"`
 	Surface   string `json:"surface,omitempty"`
@@ -104,9 +104,10 @@ type Line struct {
 	JobID    string `json:"job_id,omitempty"`
 	// StateDir is the folder of the state the call went with; "" for
 	// the configuration's (evo login).
-	StateDir string `json:"state_dir,omitempty"`
-
-	Key *state.Maker `json:"key,omitempty"`
+	StateDir string       `json:"state_dir,omitempty"`
+	Key      *state.Maker `json:"key,omitempty"`
+	// KeyFingerprint identifies the sending key locally when checking disk records.
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
 }
 
 // DirName is the directory of the journal: beside intents/.
@@ -123,17 +124,38 @@ func DirOf(intentsDir string) string {
 // a line is a write of a few hundred bytes.
 const lockWait = 2 * time.Second
 
+// DurableSyncFile and DurableSyncDir flush journal data and directory entries
+// to durable storage in AppendDurable. Tests may replace them to inject sync
+// faults.
+var (
+	DurableSyncFile = func(f *os.File) error { return f.Sync() }
+	DurableSyncDir  = config.SyncDir
+)
+
 // Append writes l as one line of the file of its day (UTC) in dir, under
 // the lock of the directory. A line whose outcome is not of the list, or
 // whose time is not a time, is not written. The directory and the file
 // are evo's own: a link in their place is refused, not followed.
 func Append(dir string, l Line) error {
+	return writeLine(dir, l, false)
+}
+
+// AppendDurable writes l like Append and fsyncs both the journal file and its
+// directory before returning so critical settlement records survive an OS
+// crash or power loss.
+func AppendDurable(dir string, l Line) error {
+	return writeLine(dir, l, true)
+}
+
+func writeLine(dir string, l Line, durable bool) error {
 	if !Known(l.Outcome) {
-		return fmt.Errorf("outcome %q is not of the journal", l.Outcome)
+		return errors.New(i18n.Tf("outcome %q is not of the journal", "исход %q не относится к журналу", l.Outcome))
+	}
+	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
+		return errors.New(i18n.Tf("%s is not a directory of evo", "%s не является каталогом evo", dir))
 	}
 	l.Format = Format
-
-	for _, f := range []*string{&l.Tool, &l.Surface, &l.ProjectID, &l.Zone, &l.Name, &l.Target, &l.Kind, &l.Parent, &l.ResourceID, &l.Reason, &l.OperationID, &l.JobID, &l.StateDir} {
+	for _, f := range []*string{&l.Tool, &l.Surface, &l.ProjectID, &l.Zone, &l.Name, &l.Target, &l.Kind, &l.Parent, &l.ResourceID, &l.Reason, &l.OperationID, &l.JobID, &l.StateDir, &l.KeyFingerprint} {
 		*f = fit(*f)
 	}
 	if l.Key != nil {
@@ -145,11 +167,7 @@ func Append(dir string, l Line) error {
 	if err != nil {
 		return err
 	}
-
 	l.Time = at.UTC().Format(time.RFC3339)
-	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory of evo", dir)
-	}
 	if err := config.MkdirPrivate(dir); err != nil {
 		return err
 	}
@@ -166,7 +184,6 @@ func Append(dir string, l Line) error {
 	if err != nil {
 		return err
 	}
-
 	line := append(data, '\n')
 	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
 		last := make([]byte, 1)
@@ -182,7 +199,81 @@ func Append(dir string, l Line) error {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if durable {
+		syncFile := DurableSyncFile
+		if syncFile == nil {
+			syncFile = func(f *os.File) error { return f.Sync() }
+		}
+		if err := syncFile(f); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if durable {
+		syncDir := DurableSyncDir
+		if syncDir == nil {
+			syncDir = config.SyncDir
+		}
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncJournalDurable re-confirms that all journal files in dir and the
+// directory itself are durably flushed to storage using DurableSyncFile and
+// DurableSyncDir before callers remove the last remaining local proof (such as
+// an open intent receipt).
+func SyncJournalDurable(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return &os.PathError{Op: "syncdir", Path: dir, Err: os.ErrInvalid}
+	}
+	unlock, err := state.FileLock(filepath.Join(dir, DirName+".lock"), lockWait)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	syncFile := DurableSyncFile
+	if syncFile == nil {
+		syncFile = func(f *os.File) error { return f.Sync() }
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		if !e.Type().IsRegular() {
+			return &os.PathError{Op: "open", Path: filepath.Join(dir, e.Name()), Err: os.ErrInvalid}
+		}
+		f, err := config.OpenNoFollow(filepath.Join(dir, e.Name()), os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		serr := syncFile(f)
+		cerr := f.Close()
+		if serr != nil {
+			return serr
+		}
+		if cerr != nil {
+			return cerr
+		}
+	}
+	syncDir := DurableSyncDir
+	if syncDir == nil {
+		syncDir = config.SyncDir
+	}
+	return syncDir(dir)
 }
 
 // FileOf is the file of the day of at in dir.
@@ -191,7 +282,17 @@ func FileOf(dir string, at time.Time) string {
 }
 
 func Live(lines []Line) []Line {
-	live := liveMask(lines)
+	return selectLive(lines, false)
+}
+
+// LiveByProject resolves each intent within its recorded project. The caller
+// has already excluded records without an admitted project.
+func LiveByProject(lines []Line) []Line {
+	return selectLive(lines, true)
+}
+
+func selectLive(lines []Line, byProject bool) []Line {
+	live := liveMask(lines, byProject)
 	var out []Line
 	for i, l := range lines {
 		if live[i] {
@@ -202,16 +303,18 @@ func Live(lines []Line) []Line {
 }
 
 // liveMask is Live by position: live[i] tells lines[i].
-func liveMask(lines []Line) []bool {
-	last := map[string]int{}
+func liveMask(lines []Line, byProject bool) []bool {
+	type receipt struct{ id, project string }
+	last := map[receipt]int{}
 	type mark struct {
-		i       int
-		project string
+		i        int
+		project  string
+		intentID string
+		outcome  string
 	}
 	held := map[string][]mark{} // created or found, not gone yet
 	gone := map[string][]mark{} // deleted, already_deleted, not_found
 	key := func(l Line) string { return l.Kind + "\x00" + l.Parent + "\x00" + l.ResourceID }
-
 	order := make([]int, len(lines))
 	for i := range order {
 		order[i] = i
@@ -223,20 +326,36 @@ func liveMask(lines []Line) []bool {
 	}
 	for _, i := range order {
 		l := lines[i]
-
 		if l.Format != Format || !Known(l.Outcome) {
 			continue
 		}
-		last[l.IntentID] = i
+		call := receipt{id: l.IntentID}
+		if byProject {
+			call.project = l.ProjectID
+		}
+		last[call] = i
 		if l.ResourceID == "" {
 			continue
 		}
 		k := key(l)
 		switch l.Outcome {
 		case Created, Found:
-			held[k] = append(held[k], mark{i, l.ProjectID})
+			replaced := false
+			if l.IntentID != "" {
+				for idx := range held[k] {
+					h := held[k][idx]
+					if h.intentID == l.IntentID && h.outcome == l.Outcome && h.project == l.ProjectID {
+						held[k][idx].i = i
+						replaced = true
+						break
+					}
+				}
+			}
+			if !replaced {
+				held[k] = append(held[k], mark{i: i, project: l.ProjectID, intentID: l.IntentID, outcome: l.Outcome})
+			}
 		case Deleted, AlreadyDeleted, NotFound:
-			gone[k] = append(gone[k], mark{i, l.ProjectID})
+			gone[k] = append(gone[k], mark{i: i, project: l.ProjectID})
 			kept := held[k][:0]
 			for _, h := range held[k] {
 				if !sameProject(h.project, l.ProjectID) {

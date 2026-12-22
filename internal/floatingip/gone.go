@@ -7,9 +7,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
+	"time"
 
 	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
 	"github.com/cloud-ru/evo-cmcp/internal/provision"
 )
 
@@ -32,6 +35,10 @@ func ServiceNotFound(err error) bool {
 // card. A successful DELETE, an incomplete response or a failed read do
 // not settle a billed resource.
 func Gone(ctx context.Context, cloud provision.CloudAPI, id string) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, clerrors.New(clerrors.CodeAPIError, i18n.T("The floating IP ID is missing. Its release is unconfirmed.", "Не указан ID плавающего IP. Освобождение не подтверждено."), "")
+	}
 	fip, err := provision.ReadFloatingIPForCleanup(ctx, cloud, id)
 	if ServiceNotFound(err) {
 		return true, nil
@@ -39,8 +46,16 @@ func Gone(ctx context.Context, cloud provision.CloudAPI, id string) (bool, error
 	if err != nil {
 		return false, err
 	}
-	if fip == nil || fip.ID != id {
+	if fip == nil || !projectscope.SameResourceID(fip.ID, id) {
 		return false, clerrors.New(clerrors.CodeAPIError, i18n.T("The service did not return the requested floating IP ID. Its release is unconfirmed.", "Сервис не вернул запрошенный ID плавающего IP. Освобождение не подтверждено."), "")
 	}
 	return false, nil
+}
+
+// WaitGone polls only after DELETE. A visible card or a transient read failure
+// can outlast the request. Only a confirmed absence settles the address.
+func WaitGone(ctx context.Context, cloud provision.CloudAPI, id string, base time.Duration, refresh func(error) bool) (bool, error) {
+	return provision.PollRead(ctx, base, refresh, func(ctx context.Context) (bool, error) {
+		return Gone(ctx, cloud, id)
+	})
 }

@@ -132,5 +132,4 @@ release:
   # docs/release-notes/<тег>.md: известные
   # ограничения и миграцию пишет релиз до тега, а не руками на GitHub.
   # readFile отдаёт пустую строку, если файла нет: выпуск без анонса идёт,
-  # как раньше, и --snapshot без файла не падает.
   header: '{{ readFile (printf "docs/release-notes/%s.md" .Tag) }}'
