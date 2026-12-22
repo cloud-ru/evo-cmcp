@@ -1,6 +1,6 @@
-# evo CMCP — консольная утилита и MCP-сервер для Cloud.ru Evolution
+# evo CMCP — CLI и MCP-сервер для Cloud.ru Evolution
 
-**evo CMCP** — консольная утилита и MCP-сервер для [Cloud.ru Evolution](https://cloud.ru).
+**evo CMCP** — CLI и MCP-сервер для [Cloud.ru Evolution](https://cloud.ru).
 Один инструмент управляет облаком и для человека, и для AI-агента:
 виртуальные машины, диски, сети и балансировщики, DNS, Managed Kubernetes,
 PostgreSQL, Kafka, Redis, Object Storage, секреты и сертификаты, Artifact
@@ -8,19 +8,19 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 командой. Команда — `evo`. Страницы входа `evo login` в браузере называются
 **Evolution CMCP** — это тот же evo.
 
-- **консольная утилита для человека и скриптов**: `evo vm list`, `evo deploy`,
+- **CLI для человека и скриптов**: `evo vm list`, `evo deploy`,
   `evo k8s kubeconfig …`; у каждой команды есть `--json` и
   [стабильные коды выхода](docs/exit-codes.md).
 - **MCP-сервер для AI-агентов** (Claude Code, Cursor и др.): `evo mcp` по stdio
   или Streamable HTTP, в том числе в Docker. У каждого инструмента MCP есть
-  команда консольной утилиты с тем же ответом: `--json` команды — то, что видит агент, кроме
-  команд из закрытого списка ([mcp.md](docs/mcp.md#ответ-инструмента-и---json-команды)):
-  `evo deploy`, `evo destroy`, `evo doctor` 
+  команда CLI. Обычно её `--json` совпадает с ответом инструмента. Исключений семь —
+  `evo deploy`, `evo destroy`, `evo doctor`, `evo agent skill` и три совместимых
+  со старыми скриптами алиаса. [Форматы ответов всех семи команд](docs/mcp.md#ответ-инструмента-и---json-команды).
 - **Ничего платного без согласия**: создание ресурсов и удаление данных
   показывают превью с ценой и ждут подтверждения — одинаково у человека и у
   агента.
 
-  [Руководство пользователя](https://cdn.cloud.ru/docs/files/cmcp/evolution-cmcp-1.9.0-cloud.ru-v14.pdf)
+  [Руководство пользователя (редакция 1.9.0)](https://cdn.cloud.ru/docs/files/cmcp/evolution-cmcp-1.9.0-cloud.ru-v14.pdf)
 
 ## Быстрое подключение
 
@@ -39,7 +39,18 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 Обе ссылки подключают все группы инструментов (`--toolsets all`).
 Редактор должен видеть команду `evo` в `PATH`.
 
-## Возможности (v1.9.2)
+## Возможности (v1.10.0, 22.12.2026)
+
+**Новое в 1.10.**
+
+- `evo vm history <vm_id>` показывает историю операций по UUID, даже если ВМ уже удалена.
+- `evo vpc interfaces --free` находит свободные сетевые интерфейсы.
+  `evo vpc interface-get <interface-id>` показывает владельца, адреса и группы безопасности.
+- `evo k8s upgrade` обновляет управляющие компоненты кластера, а
+  `evo k8s nodepool-upgrade` — отдельную группу узлов. Версию нужно указать явно.
+- `evo login` показывает отдельно срок нового ключа и срок общей роли сервисного аккаунта.
+- В превью `evo deploy` видно, какие правила доступа к портам будут созданы
+  и какие уже действуют. CLI и MCP скрывают секреты, попавшие в ответы API об ошибках.
 
 **Ресурсы облака.** Виртуальные машины, диски, образы и продукты
 маркетплейса; VPC, подсети, группы безопасности и их правила, floating IP,
@@ -93,7 +104,7 @@ Artifact Registry и Container Apps. Только чтение — биллин�
 
 **Для AI-агентов (MCP).**
 - MCP-сервер: более 150 инструментов по stdio или Streamable HTTP, в том числе в Docker; у
-  каждого — команда с тем же ответом в `--json`.
+  каждого — команда с тем же ответом в `--json` (см. [docs/tools.md](docs/tools.md)).
 - Отбор групп инструментов (`--toolsets`), режим только на чтение
   (`--read-only`), ограничение проектов (`--allow-project`), HTTP с
   аутентификацией и маскированием секретов.
@@ -101,7 +112,7 @@ Artifact Registry и Container Apps. Только чтение — биллин�
   отказы не повторяют введённые значения — защита агента от инструкций,
   спрятанных в данных.
 - `evo agent setup` подключает сервер к Claude Code, Claude Desktop, Cursor,
-  VS Code, Gemini и Codex одной командой. Флаг `--skill` дополнительно
+  VS Code, Gemini, Codex и OpenCode одной командой. Флаг `--skill` дополнительно
   записывает правила для агента. Плагин устанавливается отдельно.
 
 **Для человека и скриптов.**
@@ -117,10 +128,38 @@ Artifact Registry и Container Apps. Только чтение — биллин�
 - Стабильные коды выхода и `--json` у каждой команды; русский интерфейс,
   английский — с `EVO_LANG=en`.
 - Журнал сессии `evo diag` для разбора проблем — без значений аргументов.
+- При удалении Container Apps инструмент `ca_delete` с `wait: true` ждёт до 45 секунд,
+  а `evo ca delete --wait` — до 2 минут. Если получен `deleting`, проверяйте
+  приложение через `ca_get` с `next_args` или `evo ca get <имя>` до `NOT_FOUND`.
 
-Что изменилось от версии к версии и ломающие изменения с инструкцией «было →
-стало → что поменять» — в [CHANGELOG.md](CHANGELOG.md); анонс выпуска —
-[docs/release-notes/v1.9.2.md](docs/release-notes/v1.9.2.md).
+**При переходе на 1.10.0.**
+
+- Замените SSH-ключи DSA (`ssh-dss`) на Ed25519, RSA или ECDSA и пересоздайте
+  планы со старым ключом. В защищённом режиме для [доступа к ВМ](docs/guide.md#6-вм-с-ос-или-продуктом-из-маркетплейса)
+  используйте SSH или передайте владельцу путь из `access_file` (`access_files` в стеке).
+  В личном CLI на Windows создание публичной ВМ с генерируемым паролем без публичного SSH-ключа завершается с `CONFIG_INVALID` (код 2) до создания ресурсов.
+  Для приватной ВМ в личном CLI сохраняется разовая выдача пароля.
+- Проверьте идентификаторы и параметры выбора. Некорректный UUID в поле ID,
+  пустой `flavor` или конфликт аргументов дают `USAGE` (код 1) до обращения к API.
+  В `evo ca deploy` неподдерживаемая пара CPU и памяти теперь даёт `USAGE`,
+  а ошибка операции при HTTP 200 — `API_ERROR` (код 5).
+  Если evo не может записать намерение (`CONFIG_INVALID`, код 2), проверьте права на `.evo/intents/`.
+- После потери ответа на создание ВМ, диска, DNS-записи, маршрута VPC или SNAT
+  остановите автоматические повторы при коде 3, проверьте список ресурсов и
+  получите новое согласие. В MCP передавайте `retry_confirmation` только после проверки.
+- Для подтверждения в MCP `deploy` требует одноразовый `preview_token`, а
+  `destroy` для существующей ВМ — `vm_id` из `target.id` превью.
+  Если изменились план или выбранный floating IP, проверьте новое превью.
+  При создании ВМ через `provision` без имени ориентируйтесь на `vm_id`.
+  Автоимена теперь имеют вид `evo-vm`, `evo-vm-2` и далее.
+- Если список S3 или Compute оборвался (`API_ERROR`, код 5), повторите чтение.
+  При ошибке каталога образов сохраните выбранный образ и проверьте `reason`.
+  Перед повтором `evo backup create` сверьте ID и источник одноимённых копий.
+- При неподтверждённой привязке floating IP проверьте ВМ и адрес до повтора.
+  После `evo destroy` проверьте `cleanup_pending` и [завершите уборку](docs/guide.md#если-после-удаления-вм-осталась-квитанция-плавающего-ip).
+
+[Миграция в CHANGELOG](CHANGELOG.md#миграция) · Анонс выпуска —
+[docs/release-notes/v1.10.0.md](docs/release-notes/v1.10.0.md).
 
 ## Что понадобится
 
@@ -137,13 +176,13 @@ Artifact Registry и Container Apps. Только чтение — биллин�
 ### Быстрее всего — через AI-агента
 
 Если вы работаете с агентом (Claude Code, Claude Desktop, Cursor, VS Code,
-Gemini CLI, Codex), скопируйте ему это сообщение:
+Gemini CLI, Codex, OpenCode), скопируйте ему эту строку:
 
 ```text
-Установи и настрой evo — консольную утилиту и MCP-сервер Cloud.ru Evolution — по инструкции https://github.com/cloud-ru/evo-cmcp/blob/main/docs/agent-setup.md. Проверь установку и доступ, при необходимости запусти вход в Cloud.ru через браузер и подключи evo к себе как MCP-сервер. Доступ я выдам сам на странице входа. Ключи и секреты у меня не спрашивай.
+Настрой evo по https://github.com/cloud-ru/evo-cmcp/blob/main/docs/agent-setup.md
 ```
 
-При первой настройке агент поставит evo, запустит `evo login` и подключит evo к себе. От вас —
+Агент проверит установку, при необходимости установит evo, поможет настроить доступ и подключит evo к себе. От вас —
 войти в Cloud.ru в браузере, выбрать проект и нажать «Выдать доступ»: агент
 не может нажать эту кнопку за вас, а секрет ключа не проходит через чат.
 Вход через браузер работает, когда агент и браузер — на одной машине;
@@ -161,7 +200,7 @@ evo version
 Скрипт ставит последний стабильный релиз, проверяет sha256 архива и, если
 установлен `cosign`, подпись релиза, и кладёт бинарь в `~/.local/bin` (под
 root — в `/usr/local/bin`). Конкретная версия —
-`CLOUDRU_VM_VERSION=v1.9.1` перед `sh` (см. [install.md](docs/install.md)).
+`CLOUDRU_VM_VERSION=v1.10.0` перед `sh` (см. [install.md](docs/install.md)).
 
 Windows: скачайте `evo_<версия>_windows_amd64.zip` (или `arm64`) из
 [Releases](https://github.com/cloud-ru/evo-cmcp/releases), распакуйте `evo.exe`
@@ -171,7 +210,7 @@ Windows: скачайте `evo_<версия>_windows_amd64.zip` (или `arm64`
 
 ## Обновление
 
-**Консольная утилита.** Linux и macOS — тот же запуск `install.sh`: он заменит бинарь на
+**CLI.** Linux и macOS — тот же запуск `install.sh`: он заменит бинарь на
 последний стабильный релиз. Windows — замените `evo.exe` новым из
 [Releases](https://github.com/cloud-ru/evo-cmcp/releases). Проверка:
 
@@ -179,9 +218,12 @@ Windows: скачайте `evo_<версия>_windows_amd64.zip` (или `arm64`
 evo version
 ```
 
-Профиль (`evo configure`) и ключ при обновлении сохраняются. Перед обновлением
-на следующую минорную версию прочитайте раздел «Миграция» её
-[CHANGELOG](CHANGELOG.md).
+Профиль (`evo configure`) и ключ при обновлении сохраняются. Перед установкой
+1.10.0 прочитайте [раздел «Миграция» в CHANGELOG](CHANGELOG.md#миграция).
+
+**Уведомления о новых версиях.** `evo doctor` и `evo mcp` не чаще раза в 24 часа
+проверяют последний стабильный тег релиза на `https://github.com/cloud-ru/evo-cmcp/releases/latest` (один `HEAD`-запрос без скачивания тела) и сообщают о выходе
+новой стабильной версии (подробнее и как отключить — [docs/install.md](docs/install.md#проверка-наличия-новой-версии) и [SECURITY.md](SECURITY.md)). Бинарь сам не скачивает программы и не обновляется автоматически.
 
 **Локальный агент (Claude Code, Cursor и др.).** Клиент запускает `evo mcp` из
 `PATH`, поэтому новый бинарь он подхватит при следующем запуске сервера:
@@ -190,7 +232,7 @@ evo version
 кладёт правила текущей версии evo:
 
 ```sh
-evo agent setup --client claude-code --skill
+evo agent setup --client claude-code --profile agent --skill
 ```
 
 ## Быстрый старт
@@ -244,25 +286,25 @@ https://github.com/cloud-ru/evo-cmcp/blob/main/docs/agent-setup.md». Он
 проверит evo, при необходимости запустит `evo login` и подключит evo к себе. Доступ в
 браузере выдаёте вы ([docs/agent-setup.md](docs/agent-setup.md)).
 
-После `evo configure` агент получает те же возможности через MCP. Проще всего —
+После `evo configure --profile agent` агент получает те же возможности через MCP. Проще всего —
 одной командой: она дополняет файл настроек клиента (другие серверы остаются),
 перед записью показывает diff и спрашивает согласие:
 
 ```sh
-evo agent setup --client claude-code          # claude-desktop, cursor, vscode, gemini, codex; gigaagent — печать
-evo agent setup --client claude-code --skill  # и правила для агента (docs/agent-skill.md)
+evo agent setup --client claude-code --profile agent --toolsets all          # claude-desktop, cursor, vscode, gemini, codex, opencode; gigaagent — печать
+evo agent setup --client claude-code --profile agent --toolsets all --skill  # и правила для агента (docs/agent-skill.md)
 ```
 
 Вручную — Claude Code:
 
 ```sh
-claude mcp add --transport stdio --scope project evo -- evo mcp
+claude mcp add --transport stdio --scope project evo -- evo --profile agent mcp
 ```
 
 Cursor — `~/.cursor/mcp.json` (или `.cursor/mcp.json` в проекте):
 
 ```json
-{ "mcpServers": { "evo": { "command": "evo", "args": ["mcp"] } } }
+{ "mcpServers": { "evo": { "command": "evo", "args": ["--profile", "agent", "mcp"] } } }
 ```
 
 Агент не создаёт и не удаляет ничего платного без вашего согласия: изменяющий
@@ -270,19 +312,18 @@ Cursor — `~/.cursor/mcp.json` (или `.cursor/mcp.json` в проекте):
 HTTP-режим, Docker-образ, отбор групп инструментов (`--toolsets`), ограничение
 проектов (`--allow-project`) и режим только на чтение для агента без
 присмотра (`--read-only`) — [docs/mcp.md](docs/mcp.md); полный список
-инструментов (их более 150) — в [docs/tools.md](docs/tools.md).
+инструментов — в [docs/tools.md](docs/tools.md).
 
 ### Плагин Cloud.ru Evolution для Cursor
 
 Плагин запускает локальный MCP-сервер `evo` с профилем `agent` и
-[всеми группами инструментов](mcp.json) (`--toolsets all`). В evo 1.9.2
-это 175 инструментов. Их число зависит от установленной версии `evo`.
+[всеми группами инструментов](mcp.json) (`--toolsets all`). Актуальный каталог инструментов версии `evo` — в [docs/tools.md](docs/tools.md).
 
 Если вы уже подключили `evo` к Cursor через промпт, ссылку или настройки MCP,
 пропустите этот раздел, чтобы не создать второе подключение. К готовому
 подключению можно [добавить навык `evo-guide`](https://github.com/cloud-ru/evo-cmcp/blob/main/docs/agent-plugin.md).
 
-1. [Установите консольную утилиту](#установка). Убедитесь, что команда
+1. [Установите CLI](#установка). Убедитесь, что команда
    `evo --version` работает в терминале Cursor.
 2. Если профиля `agent` ещё нет, [настройте доступ](docs/auth.md)
    командой `evo login --for agent`. В браузере проверьте проект и права
@@ -311,12 +352,12 @@ HTTP-режим, Docker-образ, отбор групп инструменто
 
 | Команда | Что делает |
 |---|---|
-| `vm`, `disk`, `vpc` | ВМ (в том числе запуск, остановка, перезагрузка, смена конфигурации, консоль), диски, сети, подсети, группы безопасности и их правила, порты (`vpc open-ports`), floating IP |
+| `vm`, `disk`, `vpc` | ВМ (в том числе запуск, остановка, перезагрузка, смена конфигурации, консоль, история операций `vm history`), диски, сети, подсети, сетевые интерфейсы (`vpc interfaces`), группы безопасности и их правила, порты (`vpc open-ports`), floating IP |
 | `backup` | резервные копии ВМ и дисков: создание, список, восстановление диска, удаление |
 | `history` | журнал изменений evo в облаке и проверка, что из этого ещё есть |
 | `image` | образы ВМ: ОС и продукты маркетплейса — поиск по имени, карточка с UUID; свой образ из диска (`image create`) |
 | `marketplace` | витрина: ОС, продукты маркетплейса и плагины Kubernetes одним списком, с командой развёртывания каждого (только чтение) |
-| `k8s` | кластеры Managed Kubernetes, node pool'ы, плагины (каталог, версии, установка), kubeconfig, `kubectl`/`helm` |
+| `k8s` | кластеры Managed Kubernetes (включая раздельное обновление кластера и групп узлов), node pool'ы, плагины (каталог, версии, установка), kubeconfig, `kubectl`/`helm` |
 | `pg`, `kafka`, `redis` | кластеры PostgreSQL (базы, пользователи, бэкапы), Kafka и Redis |
 | `s3` | бакеты и объекты Object Storage |
 | `secret`, `cert` | Secret Manager; TLS-сертификаты Certificate Manager, в том числе Let's Encrypt |
@@ -324,7 +365,7 @@ HTTP-режим, Docker-образ, отбор групп инструменто
 | `ar`, `ca` | реестры Artifact Registry; приложения Container Apps |
 | `stack` | стек ресурсов по одному манифесту: план с ценой, применение, ход, удаление |
 | `billing`, `audit`, `metrics`, `iam`, `org` | баланс, потребление и FinOps; журнал аудита; метрики мониторинга; сервисные аккаунты; квоты (только чтение) |
-| `tools list` / `describe` / `call` | любой инструмент MCP-сервера (их более 150) по имени, с аргументами `--arg` |
+| `tools list` / `describe` / `call` | любой инструмент MCP-сервера по имени, с аргументами `--arg` |
 | `deploy`, `status`, `logs`, `verify`, `destroy` | сценарий «compose → ВМ» |
 | `configure`, `whoami`, `doctor` | профили, проверка ключа и окружения |
 | `mcp` | MCP-сервер для агентов |
@@ -334,7 +375,7 @@ HTTP-режим, Docker-образ, отбор групп инструменто
 
 ## Язык
 
-Консольная утилита говорит по-русски: справка, ход выполнения, превью, ошибки и подсказки.
+CLI говорит по-русски: справка, ход выполнения, превью, ошибки и подсказки.
 По-английски — с переменной `EVO_LANG=en`:
 
 ```sh
@@ -358,8 +399,9 @@ MCP-сервер (`evo mcp`) всегда отвечает по-английск
 | [docs/auth.md](docs/auth.md) | сервисный аккаунт и ключ, роли, профили, все переменные окружения, что хранится на диске, ротация ключа |
 | [docs/mcp.md](docs/mcp.md) | MCP по stdio и HTTP, конфиги Claude Code и Cursor, Docker-образ |
 | [docs/agent-setup.md](docs/agent-setup.md) | подключить evo к агенту одной вставкой: промпт для агента |
+| [docs/agent-plugin.md](docs/agent-plugin.md) | плагин Cloud.ru Evolution cMCP с навыком `evo-guide` |
 | [docs/commands.md](docs/commands.md) | справка по всем командам; у команд без инструмента MCP — пометка «Локальная команда» с причиной |
-| [docs/tools.md](docs/tools.md) | каталог всех инструментов MCP и `evo tools`: группа, команда консольной утилиты, меняет ли, обязательные аргументы, описание по-английски и по-русски |
+| [docs/tools.md](docs/tools.md) | каталог всех инструментов MCP и `evo tools`: группа, команда CLI, меняет ли, обязательные аргументы, описание по-английски и по-русски |
 | [docs/exit-codes.md](docs/exit-codes.md) | коды выхода и формат ошибок `--json` |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | типовые ошибки и что приложить к обращению |
 | [docs/journal.md](docs/journal.md) | журнал сессии: `evo diag on/status/export`, что записывается и чего нет |

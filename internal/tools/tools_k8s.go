@@ -23,20 +23,85 @@ import (
 	"github.com/cloud-ru/evo-cmcp/internal/provision"
 )
 
-// k8sClient builds an authenticated mk8s client and returns it together with
-// the service-account id (from the IAM token's `sub` claim) used as clusterSaId.
-func (s *Registry) k8sClient(ctx context.Context) (*mk8s.Client, string, string, error) {
-	eng, err := s.engineFor(ctx, nil)
+// k8sClientAndEngine returns the call's pinned mk8s client, engine, project ID
+// and IAM token subject (`sub` claim). Within one tool call the same engine,
+// credentials and token are reused across admission, reads, POST and
+// post-POST bookkeeping.
+func (s *Registry) k8sClientAndEngine(ctx context.Context) (*mk8s.Client, *engine.Engine, string, string, error) {
+	eng, err := s.pinnedEngineFor(ctx)
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, "", "", err
+	}
+	pid := eng.Config.ProjectID
+	pin := callAuthPinOf(ctx)
+	if pin != nil {
+		pin.mu.Lock()
+		hasTok := pin.hasTok
+		tok := pin.tok
+		sub := pin.sub
+		cli := pin.k8sClients[pid]
+		pin.mu.Unlock()
+		if cli != nil {
+			if err := verifyProfileSubject(eng, sub); err != nil {
+				return nil, nil, "", "", err
+			}
+			return cli, eng, pid, sub, nil
+		}
+		if hasTok {
+			if err := verifyProfileSubject(eng, sub); err != nil {
+				return nil, nil, "", "", err
+			}
+			cli = mk8s.New(tok, pid, "")
+			pin.mu.Lock()
+			if pin.k8sClients == nil {
+				pin.k8sClients = map[string]*mk8s.Client{}
+			}
+			if existing := pin.k8sClients[pid]; existing != nil {
+				cli = existing
+			} else {
+				pin.k8sClients[pid] = cli
+			}
+			pin.mu.Unlock()
+			return cli, eng, pid, sub, nil
+		}
 	}
 	tok, err := eng.Auth.Token(ctx)
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, "", "", err
 	}
-	pid := eng.Config.ProjectID
+	sub := strings.TrimSpace(jwtSub(tok.Value))
+	if err := verifyProfileSubject(eng, sub); err != nil {
+		return nil, nil, "", "", err
+	}
 	cli := mk8s.New(tok.Value, pid, "")
-	return cli, pid, jwtSub(tok.Value), nil
+	if pin != nil {
+		pin.mu.Lock()
+		if !pin.hasTok {
+			pin.tok = tok.Value
+			pin.hasTok = true
+			pin.sub = sub
+		} else {
+			sub = pin.sub
+			cli = mk8s.New(pin.tok, pid, "")
+		}
+		if pin.k8sClients == nil {
+			pin.k8sClients = map[string]*mk8s.Client{}
+		}
+		if existing := pin.k8sClients[pid]; existing != nil {
+			cli = existing
+		} else {
+			pin.k8sClients[pid] = cli
+		}
+		pin.mu.Unlock()
+	}
+	return cli, eng, pid, sub, nil
+}
+
+// k8sClient builds an authenticated mk8s client and returns it together with
+// the service-account id (from the IAM token's `sub` claim) used as clusterSaId.
+func (s *Registry) k8sClient(ctx context.Context) (*mk8s.Client, string, string, error) {
+	cli, _, pid, sub, err := s.k8sClientAndEngine(ctx)
+	return cli, pid, sub, err
 }
 
 // jwtSub extracts the `sub` claim (service-account id) from a JWT.
@@ -112,7 +177,6 @@ func (s *Registry) handleK8sOptions(ctx context.Context, args map[string]any) (s
 	for _, f := range pc.Flavors {
 		if f.GPU == 0 {
 			row := map[string]any{"flavor_id": f.FlavorID, "name": f.Name, "cpu": f.CPU, "ram": f.RAM}
-
 			if f.Purpose != "" {
 				row["purpose"] = f.Purpose
 			}
@@ -152,12 +216,16 @@ type k8sPlan struct {
 // the preview of k8s_create (k8sPreview).
 func (p k8sPlan) resolved() map[string]any {
 	cp := p.req.ControlPlaneConfiguration
-	return map[string]any{
+	out := map[string]any{
 		"zone": p.zone, "subnet_id": p.req.NetworkConfiguration.PrivateVipSubnetID, "subnet_name": p.subnetName,
-		"flavor": p.flavor.Name, "cpu": p.flavor.CPU, "ram_gb": p.flavor.RAM,
+		"flavor": p.flavor.Name, "flavor_id": p.flavor.FlavorID, "cpu": p.flavor.CPU, "ram_gb": p.flavor.RAM,
 		"version": cp.Version, "master_count": cp.SizingConfiguration.MasterCount,
 		"kube_api_internet": p.req.NetworkConfiguration.KubeApiInternet,
 	}
+	if len(cp.Zones) > 0 && cp.Zones[0] != "" {
+		out["zone_id"] = cp.Zones[0]
+	}
+	return out
 }
 
 func pickK8sFlavor(flavors []mk8s.Flavor, want string, cpu, ram int) (mk8s.Flavor, error) {
@@ -189,7 +257,7 @@ func pickK8sFlavor(flavors []mk8s.Flavor, want string, cpu, ram int) (mk8s.Flavo
 	}
 	if best == nil {
 		return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("no k8s flavor without a GPU with cpu>=%d ram>=%d", "нет конфигурации k8s без GPU с cpu>=%d ram>=%d", cpu, ram), hint)
+			i18n.T("no k8s flavor without a GPU matches the requested cpu and ram_gb", "нет конфигурации k8s без GPU для запрошенных cpu и ram_gb"), hint)
 	}
 	return *best, nil
 }
@@ -274,8 +342,7 @@ func (s *Registry) resolveK8sPlan(ctx context.Context, args map[string]any) (k8s
 		ControlPlaneConfiguration: mk8s.ControlPlaneConfiguration{
 			Version:             version,
 			SizingConfiguration: mk8s.SizingConfiguration{MasterCount: masterCount, FlavorID: flavor.FlavorID},
-
-			Zones: []string{zone.mk8sID},
+			Zones:               []string{zone.mk8sID},
 		},
 		NetworkConfiguration:  mk8s.NetworkConfiguration{PrivateVipSubnetID: subnetID, KubeApiInternet: kubeApiInternet},
 		IdentityConfiguration: mk8s.IdentityConfiguration{ClusterSaID: clusterSaID},
@@ -305,8 +372,7 @@ func (s *Registry) handleK8sPlan(ctx context.Context, args map[string]any) (stri
 		"cluster_sa_id":     req.IdentityConfiguration.ClusterSaID,
 		"kube_api_internet": req.NetworkConfiguration.KubeApiInternet,
 		"warnings":          plan.warnings,
-
-		"note": i18n.T("Read-only plan. On the user's approval call k8s_create with the same args + confirmed=true. Cluster creation is async (5-10 min per the docs, 7-12 seen live); poll k8s_get. Add workers with k8s_add_nodepool.",
+		"note": i18n.T("Read-only plan. On the user's approval call k8s_create with the same args. Cluster creation is async (5-10 min per the docs, 7-12 seen live); poll k8s_get. Add workers with k8s_add_nodepool.",
 			"План только для чтения: кластер не создан. Создать — evo k8s create с теми же флагами (без терминала — с --yes). Кластер создаётся асинхронно: 5–10 мин по документации, вживую 7–12; статус — evo k8s get <ID кластера>. Рабочие узлы — evo k8s add-nodepool <ID кластера>."),
 	}), false
 }
@@ -316,7 +382,6 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 	if err := k8sArgsError(args); err != nil {
 		return nil, err
 	}
-
 	name := k8sClusterNameArg(args)
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {
@@ -335,9 +400,8 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 		return nil, fmt.Errorf(i18n.T("check the name is free: list clusters: %w", "проверка, что имя свободно: список кластеров: %w"), err)
 	}
 	if id, st, ok := takenName(listed, name); ok {
-		return answered(nameTakenResult(i18n.T("Kubernetes cluster", "кластер Kubernetes"), name, id, st, "k8s_get cluster_id="+id)), nil
+		return answered(nameTakenResult(i18n.T("Kubernetes cluster", "кластер Kubernetes"), name, id, st, "k8s_get cluster_id="+quoteCloud(id))), nil
 	}
-
 	plan, err := s.resolveK8sPlan(ctx, args)
 	if err != nil {
 		return nil, err
@@ -366,11 +430,19 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 		}
 		out := map[string]any{
 			"status":       "creating",
-			"cluster_id":   op.ResourceID,
 			"operation_id": op.ID,
 			"name":         req.Name,
-			"note": i18n.T("Cluster is provisioning (async, about 10 min). Poll k8s_get with this cluster_id until status is running, then k8s_kubeconfig.",
-				fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", op.ResourceID)),
+		}
+		if op.ResourceID != "" {
+			ruNote := fmt.Sprintf("Кластер %s создаётся (асинхронно, около 10 мин). ID кластера содержит небезопасные для команды символы, поэтому готовая команда не подставлена — найдите его через evo k8s list или в консоли Cloud.ru, дождитесь статуса running и затем получите kubeconfig.", quoteCloud(op.ResourceID))
+			if q, ok := shellQuoteCLI(op.ResourceID); ok {
+				ruNote = fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", q)
+			}
+			out["cluster_id"] = op.ResourceID
+			out["note"] = i18n.T("Cluster is provisioning (async, about 10 min). Poll k8s_get with this cluster_id until status is running, then k8s_kubeconfig.", ruNote)
+		} else {
+			out["note"] = i18n.T("Cluster creation was accepted (async, about 10 min). Poll k8s_operation with this operation_id, then check k8s_list for the cluster_id.",
+				"Создание кластера принято (асинхронно, около 10 мин). Опрашивайте evo k8s operation с этим operation_id, затем получите cluster_id через evo k8s list.")
 		}
 		s.goingOn(ctx, out, "k8s_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false
@@ -407,12 +479,12 @@ func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any)
 		embed = v
 	}
 	if !embed {
-		return toJSON(map[string]any{"kubeconfig": plain, "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
+		return toJSON(map[string]any{"kubeconfig": mk8s.SanitizeKubeconfig(plain), "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
 	}
-	keyID, secret := s.accessKey()
+	keyID, secret := s.accessKey(ctx)
 	if keyID == "" || secret == "" {
 		return toJSON(map[string]any{
-			"kubeconfig": plain,
+			"kubeconfig": mk8s.SanitizeKubeconfig(plain),
 			"warning": i18n.T("embed_token requested but no Cloud.ru access key is configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — returned the raw kubeconfig, which needs the 'cloudlogin' exec plugin.",
 				"embed_token запрошен, но ключ доступа Cloud.ru не настроен (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET) — возвращён исходный kubeconfig, которому нужен плагин cloudlogin."),
 		}), false
@@ -421,9 +493,9 @@ func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any)
 	if e != nil {
 		return errResult(fmt.Errorf(i18n.T("embed_token: OIDC token exchange failed: %w", "embed_token: не удалось получить токен OIDC: %w"), e)), true
 	}
-	embedded, e := mk8s.EmbedToken(plain, tok)
+	embedded, e := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
 	if e != nil {
-		return errResult(fmt.Errorf("embed_token: %w", e)), true
+		return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
 	}
 	return toJSON(map[string]any{
 		"kubeconfig": embedded,
@@ -468,7 +540,32 @@ func (s *Registry) handleK8sOperation(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "k8s_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	expected, hasExpected := admittedK8sOperationOf(ctx)
+	if !hasExpected {
+		var refusal string
+		expected, hasExpected, refusal = s.resolveUnboundK8sUpgradeOp(ctx, id)
+		if refusal != "" {
+			return refusal, true
+		}
+	}
+	var provErr *k8sOpProvenanceError
+	text, isErr := s.operation(ctx, "k8s_operation", args, func(ctx context.Context) (any, error) {
+		op, err := cli.GetOperation(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if hasExpected && expected.resourceID != "" {
+			if err := verifyK8sUpgradeOpForAttempt(op, id, expected.resourceID, expected.attemptStartedAt, expected.operationCreatedAt, expected.rotatedKey); err != nil {
+				provErr = newK8sOpProvenanceError(id, expected)
+				return nil, provErr.err
+			}
+		}
+		return op, nil
+	})
+	if provErr != nil {
+		return k8sOpProvenanceRefusal(id, provErr), true
+	}
+	return text, isErr
 }
 
 func (s *Registry) handleK8sNodePools(ctx context.Context, args map[string]any) (string, bool) {
@@ -567,16 +664,18 @@ var scaleWait = opWaitMaxSeconds
 // poolClusterName writes into out the cluster of the pool card by its
 // name, cluster_name, next to its id — as a person knows it. A cluster
 // that is not read leaves out as it is: the id is there.
-func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string]any) {
+func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string]any) string {
 	cid, _ := card["cluster_id"].(string)
 	if cid == "" {
-		return
+		return ""
 	}
 	if c, err := cli.GetCluster(ctx, cid); err == nil {
 		if name, _ := c["name"].(string); name != "" {
 			out["cluster_name"] = name
 		}
+		return firstNonEmptyStr(stringArg(c, "projectId"), stringArg(c, "project_id"))
 	}
+	return ""
 }
 
 // poolScale is the scale of a pool as its card reads: the count of a fixed
@@ -597,7 +696,6 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 	if _, ok := args["count"]; !ok {
 		return nil, usageErr("count is required", "нужен count")
 	}
-
 	count := intArg(args, "count", 0)
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {
@@ -722,7 +820,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 			will[k] = v
 		}
 	}
-	poolClusterName(ctx, cli, card, will)
+	_ = poolClusterName(ctx, cli, card, will)
 	preview := map[string]any{"preview": will}
 	var warnings []string
 	switch {
@@ -737,7 +835,6 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 		}
 		preview["message"] = i18n.Tf("k8s_nodepool_scale adds %d billable node(s) to node pool %s: %d → %d.",
 			"k8s_nodepool_scale добавляет платные узлы в группу %[2]s: %[1]d шт., было %[3]d, станет %[4]d.", add, label, desired, count)
-
 		will["price_classes"] = []engine.ResourcePrice{{Resource: engine.ResourceK8sNodePool, Class: engine.PricePaidUnpriced,
 			Note: i18n.T("price unknown, the resource is billable: the nodes of a pool are billed for their flavor and disk by the rates at tariff_url",
 				"цена неизвестна, ресурс платный: узлы группы тарифицируются по своей конфигурации и диску, тарифы — по tariff_url")}}
@@ -757,7 +854,6 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 		warnings = append(warnings, i18n.Tf("the pool is in status %s, not running: whether the platform accepts the scale is unknown",
 			"группа в состоянии %s, а не работает: примет ли платформа изменение — неизвестно", quoteCloud(status)))
 	}
-
 	if len(warnings) > 0 {
 		preview["warning"] = strings.Join(warnings, "; ")
 	}
@@ -791,7 +887,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 					details["platform_code"] = code
 				}
 				return errAnswer(clierrors.New(clierrors.CodeAPIError,
-					i18n.Tf("the scale of node pool %s failed: its operation %s ended with the error %s", "изменение числа узлов группы %s не удалось: операция %s завершилась ошибкой %s", id, op.ID, quoteCloud(fmt.Sprint(msg))),
+					i18n.Tf("the scale of node pool %s failed: its operation %s ended with the error %s", "изменение числа узлов группы %s не удалось: операция %s завершилась ошибкой %s", id, quoteCloud(op.ID), quoteCloud(fmt.Sprint(msg))),
 					i18n.T("k8s_nodepool_get shows the pool as it is now.", "Группу, как она есть сейчас, показывает evo k8s nodepool-get.")),
 					map[string]any{"nodepool_id": id, "operation_id": op.ID, "details": details}), true
 			}
@@ -800,7 +896,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 				return toJSON(ans), false
 			}
 		}
-		ans["next"] = fmt.Sprintf("k8s_operation operation_id=%s shows when the scale ends", op.ID)
+		ans["next"] = fmt.Sprintf("k8s_operation operation_id=%s shows when the scale ends", quoteCloud(op.ID))
 		nextStep(ans, "k8s_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
 		return toJSON(ans), false
 	}}, nil
@@ -891,18 +987,20 @@ func (s *Registry) planK8sNodePoolDelete(ctx context.Context, args map[string]an
 	if n, fixed := poolScale(card); fixed {
 		will["nodes"] = n
 	}
-	poolClusterName(ctx, cli, card, will)
+	if proj := poolClusterName(ctx, cli, card, will); proj != "" {
+		p.provenProject = proj
+	}
 	// The other pools of the cluster: a pool that is going is not one the
 	// cluster keeps. A list that is not read refuses the call — the
 	// preview would not know what the cluster is left with.
 	cid, _ := card["cluster_id"].(string)
+	p.provenParent = parentRef("cluster_id", cid)
 	pools, err := cli.ListNodePools(ctx, cid)
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError,
 			i18n.Tf("node pool %s: the node pools of its cluster could not be read, so evo cannot tell whether it is the last one; nothing was sent", "группа узлов %s: список групп её кластера не прочитан — последняя ли она, evo сказать не может; ничего не отправлено", id),
 			i18n.T("Repeat the call; k8s_nodepools shows the pools of the cluster.", "Повторите вызов; группы кластера показывает evo k8s nodepools."), err)
 	}
-
 	last, running := true, false
 	var idle []string
 	for _, o := range pools {
@@ -1002,6 +1100,9 @@ func nodePoolCard(np map[string]any) map[string]any {
 	put("labels", sub(np, "labels")["labels"])
 	put("taints", sub(np, "taints")["taints"])
 	put("upgrade_versions", sub(np, "versionUpgrade")["availableVersions"])
+	if ui := sub(np, "upgradeInfo"); len(ui) > 0 {
+		out["upgrade_info"] = ui
+	}
 	return out
 }
 
@@ -1015,7 +1116,8 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-
+	// A pool of the name in the cluster: a repeat after a lost answer made
+	// a second billable pool (fault matrix, process audit 1.2.1).
 	name := nodePoolName(args)
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		return namedResources(cli.ListNodePools(ctx, clusterID))
@@ -1027,7 +1129,6 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	if id, st, ok := takenName(listed, name); ok {
 		return answered(nameTakenResult(i18n.T("node pool", "группа узлов"), name, id, st, "k8s_nodepools cluster_id="+clusterID)), nil
 	}
-
 	pc, err := cli.ProductConfiguration(ctx)
 	if err != nil {
 		return nil, err
@@ -1036,12 +1137,12 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-
 	zoneRef := stringArg(args, "zone")
+	clusterProject := ""
 	if zoneRef == "" {
 		// Not the product's default zone when the cluster's is unreadable:
 		// that is how the pool would land away from the control plane.
-		zid, zerr := clusterZoneID(ctx, cli, clusterID)
+		zid, cproj, zerr := clusterZoneID(ctx, cli, clusterID)
 		if zerr != nil {
 			return nil, fmt.Errorf(i18n.T("read the zone of cluster %s: %w (or pass zone)", "чтение зоны кластера %s: %w (или передайте zone)"), clusterID, zerr)
 		}
@@ -1050,7 +1151,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 				i18n.Tf("cluster %s does not report its zone (controlPlane.zones is empty)", "кластер %s не сообщает свою зону (controlPlane.zones пуст)", clusterID),
 				i18n.T("Pass zone: the availability zone of the cluster's control plane (k8s_get).", "Передайте --zone — зону доступности мастер-узлов кластера (evo k8s get <ID кластера>)."))
 		}
-		zoneRef = zid
+		zoneRef, clusterProject = zid, cproj
 	}
 	zone, err := s.k8sZone(ctx, pc, zoneRef)
 	if err != nil {
@@ -1089,10 +1190,9 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	// a consented call does not make.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, nil, k8sPreview(engine.ResourceK8sNodePool, name, args,
-			map[string]any{"flavor": flavor.Name, "cpu": flavor.CPU, "ram_gb": flavor.RAM, "count": count, "disk_gb": diskSize,
+			map[string]any{"flavor": flavor.Name, "flavor_id": flavor.FlavorID, "cpu": flavor.CPU, "ram_gb": flavor.RAM, "count": count, "disk_gb": diskSize,
 				"zone": zone.name, "nodes_subnet_id": nodesSubnetID, "nodes_subnet_name": nodesSubnetName,
 				"security_group_id": sgID, "security_group_name": sgName,
-
 				"update_strategy": mk8s.StrategyRollingUpdate}))
 		if err != nil {
 			return nil, err
@@ -1103,7 +1203,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := mk8s.CreateNodePoolReq{
 			ClusterID:            clusterID,
 			Name:                 name,
@@ -1113,6 +1213,9 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			UpdateConfiguration:  mk8s.NodePoolUpdateConfiguration{Strategy: mk8s.StrategyRollingUpdate},
 		}
 		op, err := cli.CreateNodePool(ctx, req)
+		if err == nil {
+			op.ID, _ = nonPlaceholderCloudID(op.ID)
+		}
 		if err != nil || op.ID == "" {
 			if err == nil {
 				err = noID("operation")
@@ -1120,12 +1223,23 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			return lostCreate(ctx, "k8s_add_nodepool", list, i18n.T("node pool", "группа узлов"), name, nil, "k8s_nodepools cluster_id="+clusterID, fmt.Errorf(i18n.T("create node pool: %w", "создание группы узлов: %w"), err))
 		}
 		out := map[string]any{
-			"status": "creating", "node_pool": name, "nodepool_id": op.ResourceID, "cluster_id": clusterID,
+			"status": "creating", "node_pool": name, "cluster_id": clusterID,
 			"operation_id": op.ID, "count": count, "flavor_id": flavor.FlavorID, "flavor": flavor.Name,
 			"note": i18n.T("Node pool is provisioning (async). Poll k8s_nodepools. NB: if Cloud.ru returns 503 'no healthy upstream' it's a transient backend outage — retry.",
 				fmt.Sprintf("Группа узлов создаётся (асинхронно). Проверяйте evo k8s nodepools %s. Если Cloud.ru отвечает 503 «no healthy upstream», это временный сбой сервиса — повторите.", clusterID)),
 		}
-		s.goingOn(ctx, out, "k8s_operation", op.ID, op.ResourceID, nil)
+		poolID, _ := validCloudID(op.ResourceID)
+		if poolID != "" {
+			out["nodepool_id"] = poolID
+		}
+		if _, ok := validCloudUUID(op.ID); ok {
+			s.goingOn(ctx, out, "k8s_operation", op.ID, poolID, nil)
+		} else {
+			// k8s_operation accepts UUIDs only. Keep the parent-scoped
+			// list as the receipt's read even before a pool ID is assigned.
+			nextStep(out, "k8s_nodepools", map[string]any{"cluster_id": clusterID})
+			s.goingOnResourceStatus(ctx, out, "", poolID, listedBy(list, poolID, name))
+		}
 		return toJSON(out), false
 	}}, nil
 }
@@ -1134,17 +1248,30 @@ func nodePoolName(args map[string]any) string {
 	return firstNonEmptyStr(stringArg(args, "name"), "nodepool-1")
 }
 
-func k8sArgsError(args map[string]any) error {
-	if _, ok := args["master_count"]; ok {
-		switch n := intArg(args, "master_count", 0); n {
-		case 1, 3, 5:
-		default:
-			return clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("master_count must be 1, 3 or 5, got %v", "master_count должен быть 1, 3 или 5, передано %v", args["master_count"]),
-				i18n.T("1 — a zonal control plane; 3 or 5 — a highly available one.", "1 — зональные мастер-узлы; 3 или 5 — отказоустойчивые."))
-		}
+// checkK8sMasterCount is the shared validator for Kubernetes control-plane
+// master_count used by both k8s_plan/k8s_create and stack_plan.
+func checkK8sMasterCount(args map[string]any) error {
+	v, ok := args["master_count"]
+	if !ok || v == nil {
+		return nil
 	}
+	switch n := intArg(args, "master_count", 0); n {
+	case 1, 3, 5:
+		return nil
+	default:
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("master_count must be 1, 3 or 5", "master_count должен быть 1, 3 или 5"),
+			i18n.T("1 — a zonal control plane; 3 or 5 — a highly available one.", "1 — зональные мастер-узлы; 3 или 5 — отказоустойчивые."))
+	}
+}
 
+func k8sArgsError(args map[string]any) error {
+	if err := checkPositiveIntArgs(args, "cpu", "ram_gb"); err != nil {
+		return err
+	}
+	if err := checkK8sMasterCount(args); err != nil {
+		return err
+	}
 	return k8sClusterName(k8sClusterNameArg(args))
 }
 
@@ -1199,8 +1326,6 @@ func (s *Registry) k8sZone(ctx context.Context, pc *mk8s.ProductConfig, ref stri
 			}
 		}
 	}
-	// The Russian hint is the CLI's (MCP speaks English, D6): evo's
-	// commands, not the tools (Cursor review of 1.2.2, CUR122-5).
 	hint := i18n.T("k8s_options lists the zones of Managed Kubernetes.", "Зоны Managed Kubernetes — в выводе evo k8s options.")
 	if len(offered) > 0 {
 		hint = i18n.Tf("Zones of Managed Kubernetes: %s (k8s_options).", "Зоны Managed Kubernetes: %s (evo k8s options).", strings.Join(offered, ", "))
@@ -1212,7 +1337,6 @@ func (s *Registry) k8sZone(ctx context.Context, pc *mk8s.ProductConfig, ref stri
 		return k8sZoneRef{}, clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("zone %s is not offered for Managed Kubernetes", "зона %s недоступна для Managed Kubernetes", z.name), hint)
 	case z.mk8sID == "":
-
 		z.mk8sID = z.computeID
 	case z.computeID == "":
 		z.computeID = z.mk8sID
@@ -1276,18 +1400,19 @@ func (s *Registry) k8sVIPSubnet(ctx context.Context, pid, subnetID string, zone 
 // clusterZoneID is the zone ID of the cluster's control plane
 // (controlPlane.zones[0] of GET /v3/clusters/{id}), "" when the cluster
 // does not list one.
-func clusterZoneID(ctx context.Context, cli *mk8s.Client, clusterID string) (string, error) {
+func clusterZoneID(ctx context.Context, cli *mk8s.Client, clusterID string) (string, string, error) {
 	m, err := cli.GetCluster(ctx, clusterID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	project := firstNonEmptyStr(stringArg(m, "projectId"), stringArg(m, "project_id"))
 	cp, _ := m["controlPlane"].(map[string]any)
 	zones, _ := cp["zones"].([]any)
 	if len(zones) == 0 {
-		return "", nil
+		return "", project, nil
 	}
 	z, _ := zones[0].(string)
-	return z, nil
+	return z, project, nil
 }
 
 // k8sNodesSubnet is the subnet of a node pool: nodes_subnet_id as given
@@ -1340,7 +1465,9 @@ func k8sPreview(resource, name string, args, resolved map[string]any) engine.Cre
 	if z == "" {
 		z = stringArg(args, "zone")
 	}
-	if z != "" {
+	if zoneID, _ := resolved["zone_id"].(string); zoneID != "" {
+		p.Zone = &deployplan.RefSpec{ID: zoneID, Name: z}
+	} else if z != "" {
 		if looksUUID(z) {
 			p.Zone = &deployplan.RefSpec{ID: z}
 		} else {
@@ -1349,7 +1476,7 @@ func k8sPreview(resource, name string, args, resolved map[string]any) engine.Cre
 	}
 	p.Add("cluster_id", stringArg(args, "cluster_id"))
 	skip := []string{"name", "zone", "cluster_id"}
-	for _, k := range []string{"flavor", "cpu", "ram_gb", "count", "disk_gb", "version", "master_count", "subnet_id", "subnet_name", "nodes_subnet_id", "nodes_subnet_name", "security_group_id", "security_group_name", "kube_api_internet", "update_strategy"} {
+	for _, k := range []string{"flavor", "flavor_id", "cpu", "ram_gb", "count", "disk_gb", "version", "master_count", "subnet_id", "subnet_name", "nodes_subnet_id", "nodes_subnet_name", "security_group_id", "security_group_name", "kube_api_internet", "update_strategy"} {
 		if v, ok := resolved[k]; ok {
 			p.Add(k, v)
 			skip = append(skip, k)

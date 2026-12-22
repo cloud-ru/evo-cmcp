@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"io"
 	"math"
@@ -58,6 +59,10 @@ func NewBaseTransport() *http.Transport {
 // replaces it alone.
 var DefaultBase http.RoundTripper = NewBaseTransport()
 
+// DefaultBackoff is the initial retry delay used by Transport when
+// Transport.Backoff is zero. Tests may shorten it to avoid multi-second waits.
+var DefaultBackoff = time.Second
+
 const (
 	// MaxRetries is the number of repeats after the first attempt.
 	MaxRetries = 3
@@ -85,7 +90,8 @@ type Transport struct {
 // it. The zero Policy repeats only what the Transport's doc lists.
 type Policy struct {
 	// DropMethods are methods besides GET and HEAD repeated after a
-	// transport error: a DELETE where a repeat answering 404 reads as done.
+	// transport error: e.g. a Compute DELETE retried with WriteRetry tracking
+	// so a subsequent 404 is not misread as "already absent".
 	DropMethods []string
 	// ReadStatuses are statuses besides 502, 503 and 504 a GET or HEAD is
 	// repeated on: a 500 of an API that answers it under load.
@@ -113,6 +119,39 @@ func (t *Transport) base() http.RoundTripper {
 }
 
 func readMethod(m string) bool { return m == http.MethodGet || m == http.MethodHead }
+
+type readAttemptsKey struct{}
+
+type readAttempts struct {
+	limit int64
+	sent  atomic.Int64
+}
+
+// LimitReadAttempts caps the GET and HEAD attempts sent through Transport
+// with ctx. The returned function reports how many reached the base transport.
+func LimitReadAttempts(ctx context.Context, limit int) (context.Context, func() int) {
+	a := &readAttempts{limit: int64(limit)}
+	return context.WithValue(ctx, readAttemptsKey{}, a), func() int { return int(a.sent.Load()) }
+}
+
+func (a *readAttempts) take() bool {
+	if a == nil {
+		return true
+	}
+	for {
+		n := a.sent.Load()
+		if n >= a.limit {
+			return false
+		}
+		if a.sent.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (a *readAttempts) exhausted() bool {
+	return a != nil && a.sent.Load() >= a.limit
+}
 
 type writesKey struct{}
 
@@ -209,6 +248,14 @@ func IsOnce(ctx context.Context) bool {
 	return once
 }
 
+type noStatusRetriesKey struct{}
+
+// NoStatusRetries returns each HTTP response to the caller's retry loop.
+// Connection errors still follow the transport's replay policy.
+func NoStatusRetries(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noStatusRetriesKey{}, true)
+}
+
 type countedKey struct{}
 
 // noteWrite counts req when it is a write of a counting context, once: a
@@ -257,11 +304,6 @@ func (t uaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // answered 401 to (OnTokenRejected).
 var tokenRejected atomic.Pointer[func(token string)]
 
-// OnTokenRejected sets f to be told the bearer token of every request a
-// Cloud.ru API answers 401 to, whichever client sent it: the token
-// provider drops that token, so the next call exchanges the key again
-// instead of sending a token the services reject until its deadline
-// (G140-3). nil stops it.
 func OnTokenRejected(f func(token string)) {
 	if f == nil {
 		tokenRejected.Store(nil)
@@ -274,12 +316,24 @@ func OnTokenRejected(f func(token string)) {
 // (OnTokenRenewed).
 var tokenRenewed atomic.Pointer[func(ctx context.Context, token string) (string, bool)]
 
-func OnTokenRenewed(f func(ctx context.Context, token string) (string, bool)) {
-	if f == nil {
-		tokenRenewed.Store(nil)
-		return
+// OnTokenRenewed sets f to be asked, for the bearer token a service
+// refused, the token that replaces it: a new one from the provider that
+// issued it, and the request goes once more with that. It returns the
+// previously installed hook (nil if none) so tests can restore it.
+// A service client takes its token once, when it is built; after
+// the machine slept the services refuse it, and a wait would end with
+// the 401 of one poll while the operation goes on (process backlog 1.6,
+// priority 1). nil stops it.
+func OnTokenRenewed(f func(ctx context.Context, token string) (string, bool)) func(ctx context.Context, token string) (string, bool) {
+	var next *func(ctx context.Context, token string) (string, bool)
+	if f != nil {
+		next = &f
 	}
-	tokenRenewed.Store(&f)
+	prev := tokenRenewed.Swap(next)
+	if prev == nil {
+		return nil
+	}
+	return *prev
 }
 
 // renewedToken is req with the bearer token its provider renewed, or req
@@ -290,7 +344,7 @@ func renewedToken(req *http.Request) *http.Request {
 	if !ok || f == nil {
 		return req
 	}
-	fresh, ok := (*f)(req.Context(), tok)
+	fresh, ok := (*f)(context.WithValue(req.Context(), writeRetryKey{}, (*WriteRetry)(nil)), tok)
 	if !ok || fresh == tok {
 		return req
 	}
@@ -348,6 +402,44 @@ func RouteNotFoundAsBadGateway(req *http.Request, resp *http.Response) *http.Res
 	return badGateway(resp, `{"message":"`+message+`"}`)
 }
 
+// S3RouteNotFoundAsBadGateway turns a 404 without a confirmed S3 XML missing-
+// resource error (NoSuchBucket / NoSuchKey within maxServiceBody) into a 502
+// Bad Gateway with an S3 XML error body carrying the RouteNotFound message.
+// HEAD responses have no body and pass through unchanged; broken reads pass
+// through with their read error intact so callers fail closed.
+func S3RouteNotFoundAsBadGateway(req *http.Request, resp *http.Response) *http.Response {
+	if resp.StatusCode != http.StatusNotFound || req.Method == http.MethodHead {
+		return resp
+	}
+	head, body, rerr := peek(resp.Body, maxServiceBody+1)
+	if rerr != nil {
+		resp.Body = body
+		return resp
+	}
+	if len(head) <= maxServiceBody && s3ServiceNotFound(head) {
+		resp.Body = body
+		return resp
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	var msg bytes.Buffer
+	_ = xml.EscapeText(&msg, []byte(i18n.T(routeNotFoundEN, routeNotFoundRU)))
+	out := badGateway(resp, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>BadGateway</Code><Message>`+msg.String()+`</Message></Error>`)
+	out.Header.Set("Content-Type", "application/xml")
+	return out
+}
+
+func s3ServiceNotFound(body []byte) bool {
+	var e struct {
+		XMLName xml.Name
+		Code    string `xml:"Code"`
+	}
+	if xml.Unmarshal(bytes.TrimSpace(body), &e) != nil || e.XMLName.Local != "Error" {
+		return false
+	}
+	return e.Code == "NoSuchBucket" || e.Code == "NoSuchKey"
+}
+
 func peek(body io.ReadCloser, n int64) ([]byte, io.ReadCloser, error) {
 	head, err := io.ReadAll(io.LimitReader(body, n))
 	rest := io.Reader(body)
@@ -386,6 +478,28 @@ func RouteNotFound(err error) bool {
 // API's (HTMLAsBadGateway, RouteNotFoundAsBadGateway): a 502 that was not
 // repeated, whatever its method.
 const Replaced = "Evo-Replaced-Answer"
+
+type writeRetryKey struct{}
+
+// WriteRetry records whether a non-read attempt in a logical HTTP call was
+// retried following a transport drop. Attached to a request context with
+// WithWriteRetry before client.Do, it spans transport retries, 401 token
+// renewals, and HTTP redirects, and cannot be spoofed by a server header.
+type WriteRetry struct {
+	retried atomic.Bool
+}
+
+// RetriedAfterDrop reports whether a non-read attempt in this logical call was
+// retried after a transport drop.
+func (w *WriteRetry) RetriedAfterDrop() bool {
+	return w != nil && w.retried.Load()
+}
+
+// WithWriteRetry returns ctx carrying a new WriteRetry tracker and that tracker.
+func WithWriteRetry(ctx context.Context) (context.Context, *WriteRetry) {
+	w := &WriteRetry{}
+	return context.WithValue(ctx, writeRetryKey{}, w), w
+}
 
 // maxServiceBody is how much of a 404 serviceNotFound reads.
 const maxServiceBody = 64 << 10
@@ -455,8 +569,11 @@ func withHeaders(req *http.Request) *http.Request {
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// One id for every attempt of the request: support sees them as one.
 	req = withHeaders(req)
-	resp, err := t.renewing(req)
-
+	var reads *readAttempts
+	if readMethod(req.Method) {
+		reads, _ = req.Context().Value(readAttemptsKey{}).(*readAttempts)
+	}
+	resp, err := t.renewing(req, reads)
 	if err == nil && !t.Policy.Keep404 {
 		resp = RouteNotFoundAsBadGateway(req, resp)
 	}
@@ -465,9 +582,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // renewing is roundTrip with one more try of a refused token, renewed.
-func (t *Transport) renewing(req *http.Request) (*http.Response, error) {
-	resp, err := t.roundTrip(req)
-	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+func (t *Transport) renewing(req *http.Request, reads *readAttempts) (*http.Response, error) {
+	retryStatus := req.Context().Value(noStatusRetriesKey{}) == nil
+	resp, err := t.roundTrip(req, reads, retryStatus)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || reads.exhausted() || !retryStatus {
 		return resp, err
 	}
 	// A refused token (answer has reported it) is tried once with the
@@ -486,13 +604,16 @@ func (t *Transport) renewing(req *http.Request) (*http.Response, error) {
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
-	return t.roundTrip(again)
+	return t.roundTrip(again, reads, retryStatus)
 }
 
-func (t *Transport) roundTrip(req *http.Request) (*http.Response, error) {
+func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatus bool) (*http.Response, error) {
 	backoff := t.Backoff
 	if backoff <= 0 {
-		backoff = time.Second
+		backoff = DefaultBackoff
+		if backoff <= 0 {
+			backoff = time.Second
+		}
 	}
 	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 	for attempt := 0; ; attempt++ {
@@ -511,18 +632,29 @@ func (t *Transport) roundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		r, below := recordBelow(r)
+		if !reads.take() {
+			if r.Body != nil {
+				r.Body.Close()
+			}
+			return nil, errors.New(i18n.T("read attempt limit reached", "достигнут предел попыток чтения"))
+		}
 		resp, err := t.base().RoundTrip(r)
 		if err == nil && !*below {
 			// The API's answer, before the transport reads it: each
 			// attempt is one (EnvRecordAnswers).
 			resp = recorded(r, resp)
 		}
-		last := attempt == MaxRetries || IsOnce(req.Context()) || req.Context().Err() != nil
+		last := attempt == MaxRetries || IsOnce(req.Context()) || req.Context().Err() != nil || reads.exhausted()
 		if err != nil {
 			// A certificate the system does not trust stays untrusted.
 			resend := readMethod(req.Method) || slices.Contains(t.Policy.DropMethods, req.Method)
 			if last || !resend || !replayable || clerrors.TLSUntrusted(err) {
 				return nil, err
+			}
+			if !readMethod(req.Method) {
+				if w, _ := req.Context().Value(writeRetryKey{}).(*WriteRetry); w != nil {
+					w.retried.Store(true)
+				}
 			}
 		} else {
 			retry := replayable && (resp.StatusCode == http.StatusTooManyRequests ||
@@ -530,7 +662,7 @@ func (t *Transport) roundTrip(req *http.Request) (*http.Response, error) {
 					resp.StatusCode == http.StatusServiceUnavailable ||
 					resp.StatusCode == http.StatusGatewayTimeout ||
 					slices.Contains(t.Policy.ReadStatuses, resp.StatusCode)))
-			if !retry || last {
+			if !retry || last || !retryStatus {
 				return answer(req, resp), nil
 			}
 			if d, ok := retryAfter(resp.Header.Get("Retry-After")); ok && !t.Policy.BackoffOnly {

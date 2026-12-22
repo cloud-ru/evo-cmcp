@@ -5,7 +5,6 @@ package receipt
 
 import (
 	"encoding/json"
-	stderrors "errors"
 	"math"
 	"strings"
 
@@ -13,7 +12,7 @@ import (
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 )
 
-var ErrUnusable = stderrors.New("no receipt")
+var ErrUnusable = i18n.Err("no receipt", "квитанция отсутствует")
 
 // Field is what a receipt must carry to name what was made: the dotted
 // path of the field and the JSON type its specification gives it.

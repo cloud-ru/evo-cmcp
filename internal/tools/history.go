@@ -15,9 +15,11 @@ import (
 	"github.com/cloud-ru/evo-cmcp/internal/history"
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 	"github.com/cloud-ru/evo-cmcp/internal/intent"
+	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
 )
 
-func historyOutcome(name string, args map[string]any, answer string) history.Outcome {
+func historyOutcome(name string, args map[string]any, answer string, errFlag ...bool) history.Outcome {
+	isErr := len(errFlag) > 0 && errFlag[0]
 	var res map[string]any
 	_ = json.Unmarshal([]byte(answer), &res)
 	out := history.Outcome{OperationID: stringArg(res, "operation_id"), JobID: stringArg(res, "job_id"), Kind: resourceKind(name)}
@@ -37,7 +39,6 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 		details, _ := res["details"].(map[string]any)
 		return createdRef(name, args, details)
 	}
-
 	madeByAnswer := func() string {
 		if !isCreate {
 			return ""
@@ -48,26 +49,34 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 		details, _ := res["details"].(map[string]any)
 		return createdID(name, details)
 	}
-
 	job := stringArg(res, "job_id")
 	if job == "" {
 		job = stringArg(args, "job_id")
 	}
-
 	if job != "" && groupOf(name) == "stack" {
 		out.Kind, out.ResourceID, out.JobID = "stack", job, job
 		out.Reason = answerReason(answer)
+		if status == "confirmation_required" {
+			out.Result, out.ResourceID, out.Reason = history.Error, "", clierrors.CodeConfirmationRequired
+			return out
+		}
+		if boolArg(res, "cleanup_pending", false) {
+			out.CleanupPending = true
+		}
 		switch status {
 		case "running", "done":
 			out.Result = history.Created
 		case "destroyed", "already_destroyed":
-			out.Result = history.Deleted
+			if out.CleanupPending {
+				out.Result = history.Unknown
+			} else {
+				out.Result = history.Deleted
+			}
 		default:
 			out.Result = history.Unknown
 		}
 		switch {
 		case out.Reason != "" && status == "" && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeUsage):
-
 			out.Result, out.ResourceID = history.Error, ""
 		case out.Reason != "":
 			out.Result = history.Unknown
@@ -82,11 +91,26 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 		deleteID = firstNonEmptyStr(deleteID, stringArg(args, "cluster_id"))
 	}
 	switch reason := answerReason(answer); {
+	case status == "confirmation_required":
+		// A read-only consent preview or re-preview (for example after target or
+		// compose change) made nothing in the cloud; any existing resource ID
+		// echoed in the preview is not a new creation.
+		out.Result = history.Error
+		out.Reason = firstNonEmptyStr(reason, clierrors.CodeConfirmationRequired)
 	case name == "destroy" && (status == "partial" || boolArg(res, "cleanup_pending", false)):
 		out.CleanupPending = true
-		out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
-	case reason != "" && intent.OutcomeUnknown(reason, answerHTTPStatus(answer)):
-
+		if reason == "" && boolArg(res, retainedFIPOnlyCleanupField, false) {
+			if status == "already_deleted" || boolArg(res, vmAlreadyDeletedField, false) {
+				out.Result, out.ResourceID = history.AlreadyDeleted, deleteID
+			} else if status == "ok" || status == "partial" {
+				out.Result, out.ResourceID = history.Deleted, deleteID
+			} else {
+				out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
+			}
+		} else {
+			out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
+		}
+	case reason != "" && answerOutcomeUnknown(answer):
 		out.Result, out.Reason, out.ResourceID = history.Unknown, reason, made()
 	case reason != "":
 		if id := madeByAnswer(); id != "" {
@@ -94,15 +118,36 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 			break
 		}
 		out.Result, out.Reason = history.Error, reason
+	case isErr:
+		if id := madeByAnswer(); id != "" {
+			out.Result, out.Reason, out.ResourceID = history.Unknown, clierrors.ReasonGeneral, id
+			break
+		}
+		out.Result, out.Reason = history.Error, clierrors.ReasonGeneral
 	case status == "already_deleted":
 		out.Result = history.AlreadyDeleted
 		if isDelete {
 			out.ResourceID = deleteID
+			if boolArg(res, floatingIPRetainedField, false) {
+				out.CleanupPending = true
+			}
 		}
+	case isDelete && answerRulesOnlyDestroy(answer):
+		// Cleaning up leftover security group rules did not delete a VM;
+		// do not record VM deletion in the journal before intent.Close.
+		out.Result = history.Changed
+	case isDelete && boolArg(res, "delete_marker", false):
+		// Placing a delete marker in a versioned bucket leaves previous
+		// object versions retained and billed.
+		out.CleanupPending = true
+		out.Result = history.Changed
 	case isDelete:
 		// The id the delete takes: the same createdRef wrote in the line
 		// of the create, so the two meet (history.Live).
 		out.ResourceID = deleteID
+		if boolArg(res, floatingIPRetainedField, false) {
+			out.CleanupPending = true
+		}
 		// A delete that goes on — its status a doing («deleting»), or a
 		// next step to read — has not removed its resource yet.
 		if strings.HasSuffix(status, "ing") || stringArg(res, "next_tool") != "" {
@@ -112,12 +157,17 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 		}
 	case isCreate:
 		id := made()
+		_, goesOn := sameToolNext(name, answer)
 		switch {
 		case id == "":
 			out.Result = history.Unknown
+		case goesOn:
+			// Intermediate progress of a multi-step create (e.g. deploying
+			// with next_tool=deploy) is not a terminal outcome yet.
+			out.Result, out.ResourceID = history.Unknown, id
 		case name == "deploy" && stringArg(res, "deploy_action") == "updated":
 			out.Result, out.ResourceID = history.Changed, id
-		case strings.HasPrefix(status, "already_") || (name == "deploy" && stringArg(res, "deploy_action") == "unchanged"):
+		case strings.HasPrefix(status, "already_") || networkCreate(name) && stringArg(res, "existing_id") == id || (name == "deploy" && stringArg(res, "deploy_action") == "unchanged"):
 			out.Result, out.ResourceID = history.Found, id
 		default:
 			out.Result, out.ResourceID = history.Created, id
@@ -242,12 +292,10 @@ func (r *Registry) journalCheck(dir string) (DoctorCheck, bool) {
 		Detail: i18n.Tf("%s: %d KB since %s, %d live lines (made and not removed, or an outcome not known)",
 			"%s: %d КБ с %s, живых строк — %d (создано и не удалено или итог неизвестен)", dir, (s.Bytes+1023)/1024, s.Oldest, s.Live)}
 	if len(s.Deferred) > 0 {
-
 		c.Status, c.Files = CheckWarn, s.Deferred
 		var files []string
 		for _, f := range s.Deferred {
 			if f.Name == history.LiveName {
-
 				files = append(files, i18n.Tf("%s: %d lines not read — the mark of the days pruned is gone or older than them; %d lines evo did not write, %d live; %s is not to be moved or removed whatever the counts",
 					"%s: строк не читается — %d: метки вычищенных дней нет или она старше их; строк не от evo — %d, живых — %d; %s не переносить и не удалять ни при каком счёте", f.Name, f.Unread, f.NotEvos, f.Live, f.Name))
 				continue
@@ -258,7 +306,6 @@ func (r *Registry) journalCheck(dir string) (DoctorCheck, bool) {
 			"; очистка отложена: продолжение изменило бы то, что history находит живым, — ничего не удаляется, и журнал растёт; очистка пробует снова каждый день (%s). Живое показывает history. Файл с живыми строками не переносить и не удалять: живая строка — ресурс, созданный и не удалённый, или неизвестный итог", strings.Join(files, "; "))
 	}
 	if s.Unfinished {
-
 		c.Status = CheckWarn
 		c.Detail += i18n.T("; the last pruning did not fit its limit of time (a large journal): nothing was removed, and it tries again the next day",
 			"; последняя очистка не уложилась в свой предел времени (журнал велик): ничего не удалено, очистка попробует снова на следующий день")
@@ -296,9 +343,22 @@ func (r *Registry) journalProvenance(del, project, id string) *engine.Provenance
 	if !ok || project == "" || id == "" {
 		return unknown
 	}
-	j, err := history.ReadAll(history.DirOf(intent.Dir(root)), r.historyCheck)
+	var selectProject func(string) bool
+	if r.projectBound {
+		project = projectscope.Canonical(project)
+		if !r.admitRecordProject(project) {
+			return unknown
+		}
+		selectProject = func(p string) bool { return projectscope.Canonical(p) == project }
+	}
+	j, err := history.ReadSelected(history.DirOf(intent.Dir(root)), r.historyCheck, selectProject)
 	if err != nil || j.Skipped > 0 {
 		return unknown
+	}
+	if r.projectBound {
+		for i := range j.Lines {
+			j.Lines[i].ProjectID = project
+		}
 	}
 	for _, l := range history.Live(j.Lines) {
 		if l.Outcome != history.Created || l.Kind != resourceKind(del) || l.ProjectID != project || l.ResourceID != id || l.Parent != "" || l.StateDir == "" || filepath.Clean(l.StateDir) != filepath.Clean(root) {

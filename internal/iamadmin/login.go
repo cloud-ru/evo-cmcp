@@ -5,6 +5,7 @@ package iamadmin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,10 +14,6 @@ import (
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 	"github.com/cloud-ru/evo-cmcp/internal/pager"
 )
-
-// The requests of evo login (B-3, contract B-1, steps 10–18 and the
-// rollback), with the token of the person who signed in; logout deletes
-// the key with the token of its own account.
 
 // Check is one question of evaluate: may the caller do Action on
 // ResourceID. A person asks for themselves: userId and serviceAccountId
@@ -39,7 +36,7 @@ func (c *Client) BulkEvaluate(ctx context.Context, checks []Check) ([]bool, erro
 	}
 	results := items(m, "results")
 	if len(results) != len(checks) {
-		return nil, fmt.Errorf("iam: bulk-evaluate answered %d results to %d checks", len(results), len(checks))
+		return nil, fmt.Errorf(i18n.T("iam: bulk-evaluate answered %d results to %d checks", "iam: bulk-evaluate вернул %d результатов на %d проверок"), len(results), len(checks))
 	}
 	byEcho := map[Check]bool{}
 	for _, r := range results {
@@ -200,7 +197,7 @@ func (c *Client) RoleID(ctx context.Context, customerID, name string) (string, e
 			return id, nil
 		}
 	}
-	return "", fmt.Errorf("iam: no product role %s", name)
+	return "", errors.New(i18n.Tf("iam: no product role %s", "iam: продуктовая роль %s не найдена", name))
 }
 
 // NewKey is an access key just created: its secret is in this answer only.

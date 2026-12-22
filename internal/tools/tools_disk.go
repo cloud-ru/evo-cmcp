@@ -54,6 +54,9 @@ func (s *Registry) listedVM(ctx context.Context, tool, ref, projectID string) (*
 	}
 	var found []*provision.VM
 	for _, v := range vms {
+		if v == nil || !v.MatchesProject(projectID) {
+			continue
+		}
 		if v.ID == ref || v.Name == ref {
 			found = append(found, v)
 		}
@@ -69,7 +72,7 @@ func (s *Registry) listedVM(ctx context.Context, tool, ref, projectID string) (*
 	case len(found) > 1 && strict:
 		ids := make([]string, len(found))
 		for i, v := range found {
-			ids[i] = v.ID
+			ids[i] = quoteCloud(v.ID)
 		}
 		return nil, clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("%d VMs of the project are named %q: %s", "в проекте %d ВМ с именем %q: %s", len(found), ref, strings.Join(ids, ", ")),
@@ -92,7 +95,12 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 	for _, d := range disks {
 		row := map[string]any{
 			"id": d["id"], "name": d["name"], "size_gb": d["size"],
-			"state": d["state"], "bootable": d["bootable"],
+			"bootable": d["bootable"],
+		}
+		for _, key := range []string{"state", "status"} {
+			if st, ok := d[key]; ok {
+				row[key] = st
+			}
 		}
 		if dt, ok := d["disk_type"].(map[string]any); ok {
 			row["disk_type"] = dt["name"]
@@ -121,7 +129,6 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	name := stringArg(args, "name")
 	sizeGB := intArg(args, "size_gb", 0)
-
 	if name == "" {
 		return answered(usageT("'name' is required", "нужен 'name'"), true), nil
 	}
@@ -129,13 +136,13 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		return answered(usageT("'size_gb' is required", "нужен 'size_gb'"), true), nil
 	}
 	if sizeGB <= 0 {
-		return answered(usageT("size_gb must be greater than 0, got %d", "size_gb должен быть больше 0, передано %d", sizeGB), true), nil
+		return answered(usageT("size_gb must be greater than 0", "size_gb должен быть больше 0"), true), nil
 	}
 	if err := provision.ValidName(i18n.T("disk", "диска"), name); err != nil {
 		return nil, err
 	}
 	if sizeGB > provision.MaxDiskGB {
-		return answered(usageT("size_gb %d is over the disk maximum of %d GB", "size_gb %d больше предельного размера диска %d ГБ", sizeGB, provision.MaxDiskGB), true), nil
+		return answered(usageT("size_gb is over the disk maximum of %d GB", "size_gb больше предельного размера диска %d ГБ", provision.MaxDiskGB), true), nil
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -168,7 +175,6 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			return nil, fmt.Errorf(i18n.T("zone %q not found", "зона %q не найдена"), z)
 		}
 	} else {
-
 		if eng.Config.Region == "" {
 			err := engine.NoZoneError("zone")
 			return answered(errAnswer(err, deployFields(err, nil)), true), nil
@@ -195,8 +201,10 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		}
 	}
 
-	list := func(ctx context.Context) ([]map[string]any, error) { return eng.Cloud.ListDisks(ctx, pid) }
-	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, "disk_list"); refused {
+	list := func(ctx context.Context) ([]map[string]any, error) {
+		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
+	}
+	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, commandForCaller(ctx, "disk_list")); refused {
 		return answered(ans, true), nil
 	}
 	// The preview is built for the question only: its price is a request
@@ -207,8 +215,8 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			return nil, err
 		}
 		return map[string]any{
-			"message": i18n.T("disk_create makes a billable disk.",
-				"disk_create создаёт платный диск."),
+			"message": i18n.Tf("%s makes a billable disk.",
+				"%s создаёт платный диск.", commandForCaller(ctx, "disk_create")),
 			"will_create": map[string]any{
 				"name": name, "size_gb": sizeGB, "disk_type": firstNonEmptyStr(req.DiskTypeName, req.DiskTypeID),
 				"zone_id": zoneID, "attach_to": attachTo, "attach_to_vm_id": vmID,
@@ -224,6 +232,18 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 				err = noID("disk")
 			}
 			return lostCreate(ctx, "disk_create", list, i18n.T("disk", "диск"), name, nil, "disk_list", fmt.Errorf(i18n.T("create disk: %w", "создание диска: %w"), err))
+		}
+		if cleanID, valid := validCloudUUID(diskID); !valid || cleanID != diskID {
+			// A successful POST may have created a billable disk. Never use
+			// an unusable identifier for a follow-up mutation.
+			fields := map[string]any{"status": "partial"}
+			if _, ok := validCloudID(diskID); ok {
+				fields["disk_id"] = diskID
+			}
+			nextStep(fields, "disk_list", map[string]any{"name": name})
+			return errAnswer(clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("Compute returned an invalid disk ID %s. The disk may have been created.", "Compute вернул некорректный ID диска %s. Диск мог быть создан.", quoteCloud(diskID)),
+				i18n.T("Check the disk list before trying again.", "Перед повтором проверьте список дисков.")), fields), true
 		}
 		res := map[string]any{"status": "created", "disk": disk}
 		if attachTo == "" || vmID == "" {
@@ -247,7 +267,6 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		res["disk"] = disk
 		partial := func(err error) (string, bool) {
 			res["status"] = "partial"
-
 			hint := i18n.T("Attach it with disk_attach once disk_list shows it available; whether to delete it instead (disk_delete) — ask the person.",
 				"Когда disk_list покажет состояние available, подключите диск через disk_attach. Об удалении через disk_delete спросите человека.")
 			if isUUID(diskID) {
@@ -262,7 +281,6 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		if waitErr != nil {
 			var lim *diskAtLimit
 			if errors.As(waitErr, &lim) {
-
 				answer := diskAtLimitAnswer(lim, diskID, i18n.T("it is attached once available.", "диск подключится, когда станет available."), "disk_attach", diskAttachArgs(diskID, attachTo))
 				answer["disk"] = disk
 				return toJSON(answer), false
@@ -272,15 +290,18 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		at, err := eng.Cloud.AttachDisk(ctx, diskID, vmID, pid)
 		if err != nil {
 			err = fmt.Errorf(i18n.T("attach: %w", "привязка: %w"), err)
-			return partial(fmt.Errorf("%w (%s)", err, i18n.Tf("last disk state read before attachment: %s",
+			return partial(fmt.Errorf(i18n.T("%w (%s)", "%w (%s)"), err, i18n.Tf("last disk state read before attachment: %s",
 				"последнее прочитанное состояние диска до привязки: %s", quoteCloud(state))))
 		}
 		res["attach"] = at
-
+		// The disk as it is after the attach, not as the create answered it
+		// (creating; C2, Ц-14).
 		if d, err := eng.Cloud.GetDisk(ctx, diskID); err == nil {
+			if err := validateDiskCard(d, diskID, callProject(ctx)); err != nil {
+				return diskRecheckFailed(res, diskID, err)
+			}
 			res["disk"] = d
 		} else {
-			// Not the create's "creating" without a word (axis 2).
 			delete(res, "disk")
 			res["disk_note"] = i18n.Tf("The disk is attached; its state after the attach was not read (%v): disk_list shows it.",
 				"Диск подключён; его состояние после подключения прочитать не удалось (%v): его показывает evo disk list.", err)
@@ -364,7 +385,7 @@ type diskAtLimit struct {
 }
 
 func (e *diskAtLimit) Error() string {
-	return fmt.Sprintf("the disk is %s at the time limit of the call", e.state)
+	return i18n.Tf("the disk is %s at the time limit of the call", "диск в состоянии %s на момент истечения лимита вызова", quoteCloud(e.state))
 }
 
 // diskAtLimitAnswer is the answer of tool whose wait for disk diskID the
@@ -374,7 +395,6 @@ func diskAtLimitAnswer(lim *diskAtLimit, diskID, why, tool string, nextArgs map[
 	answer := map[string]any{"status": lim.state, "disk_id": diskID, "disk_state": lim.state,
 		"next": i18n.Tf("Disk %s is %s at the time limit of an MCP call; %s Call %s to go on: it waits for the disk again.",
 			"Диск %s — %s к пределу времени вызова; %s Чтобы продолжить, повторите %s: команда снова дождётся диска.", diskID, quoteCloud(lim.state), why, i18n.T(tool, cliCommand(tool)))}
-
 	if !slices.Contains(diskStates, lim.state) {
 		answer["status"] = "waiting"
 	}
@@ -400,7 +420,7 @@ var diskTransient = map[string]bool{"attaching": true, "detaching": true, "exten
 const diskSettleTimeout = 30 * time.Second
 
 func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[string]any, error) {
-	d, err := eng.Cloud.GetDisk(ctx, diskID)
+	d, err := checkedDisk(ctx, eng.Cloud, diskID)
 	if err != nil {
 		return nil, err
 	}
@@ -418,7 +438,7 @@ func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[st
 			i18n.Tf("disk %s is in state %s: it cannot be changed until the state settles", "диск %s в состоянии %s: менять его можно, когда состояние устоится", diskID, quoteCloud(firstNonEmptyStr(last, "unknown"))),
 			i18n.T("Repeat the call when disk_list shows the disk available or in_use.", "Повторите вызов, когда disk_list покажет диск в available или in_use."))
 	}
-	return eng.Cloud.GetDisk(ctx, diskID)
+	return checkedDisk(ctx, eng.Cloud, diskID)
 }
 
 func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Plan, error) {
@@ -440,7 +460,6 @@ func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_attach", args)
 	}
-
 	for _, v := range diskVMs(disk) {
 		if v["id"] == vmID {
 			return answered(toJSON(map[string]any{"status": "already_attached", "disk_id": diskID, "vm_id": vmID}), false), nil
@@ -456,7 +475,6 @@ func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Pl
 		Execute: func(ctx context.Context) (string, bool) {
 			r, err := eng.Cloud.AttachDisk(ctx, diskID, vmID, eng.Config.ProjectID)
 			if err != nil && diskNotReady(err) {
-
 				if _, werr := waitDiskAvailable(ctx, eng, diskID, eng.Config.ProjectID); werr != nil {
 					var lim *diskAtLimit
 					if errors.As(werr, &lim) {
@@ -473,10 +491,6 @@ func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Pl
 		}}, nil
 }
 
-// diskChangeTarget is what disk_attach and disk_detach change, as the plan
-// read it before the question (axis 4; agent run of 1.7.0: the preview
-// named neither the disk nor the VM): the disk — its id, name and size —
-// and the VM — its id and name. The names are the cloud's (Decl.Untrusted).
 func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM) map[string]any {
 	out := map[string]any{"disk_id": diskID, "vm_id": vm.ID, "vm_name": vm.Name}
 	if name, _ := disk["name"].(string); name != "" {
@@ -485,7 +499,6 @@ func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM) map[
 	if size, ok := numberValue(disk["size"]); ok {
 		out["size_gb"] = size
 	}
-
 	if vms := diskVMs(disk); len(vms) > 0 {
 		out["attached_vms"] = vms
 	}
@@ -506,7 +519,6 @@ func anotherVMsDisk(tool, diskID, vmID string, disk map[string]any) (string, boo
 		ids = append(ids, id)
 		labels = append(labels, quoteCloud(id))
 	}
-
 	on, other := strings.Join(labels, ", "), ids[0]
 	var err error
 	switch {
@@ -552,8 +564,6 @@ func diskVMs(disk map[string]any) []map[string]any {
 	return vms
 }
 
-// diskNotReady: the attach was refused because the disk is not ready yet
-// (422 "Disk has no openstack_id", CMP-15).
 func diskNotReady(err error) bool {
 	var se *provision.StatusError
 	return errors.As(err, &se) && se.Status == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(se.Body), "openstack_id")
@@ -578,7 +588,6 @@ func (s *Registry) planDiskDetach(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_detach", args)
 	}
-
 	if st, _ := disk["state"].(string); st == "available" && len(diskVMs(disk)) == 0 {
 		return answered(toJSON(map[string]any{"status": "already_detached", "disk_id": diskID, "vm_id": vmID}), false), nil
 	}
@@ -611,16 +620,15 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 		return nil, usageErr("'size_gb' is required (the new size, larger than the current one)", "нужен 'size_gb' — новый размер, больше текущего")
 	}
 	if sizeGB <= 0 {
-		return nil, usageErr("size_gb must be greater than 0, got %d", "size_gb должен быть больше 0, передано %d", sizeGB)
+		return nil, usageErr("size_gb must be greater than 0", "size_gb должен быть больше 0")
 	}
 	if sizeGB > provision.MaxDiskGB {
-		return nil, usageErr("size_gb %d is over the disk maximum of %d GB", "size_gb %d больше предельного размера диска %d ГБ", sizeGB, provision.MaxDiskGB)
+		return nil, usageErr("size_gb is over the disk maximum of %d GB", "size_gb больше предельного размера диска %d ГБ", provision.MaxDiskGB)
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-
 	d, err := settledDisk(ctx, eng, diskID)
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_resize", args)
@@ -629,11 +637,12 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 		switch {
 		case float64(sizeGB) < cur:
 			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("disk %s has %v GB: disk_resize only grows it, %d GB is smaller", "у диска %s %v ГБ: disk_resize только увеличивает, %d ГБ меньше", diskID, cur, sizeGB),
+				i18n.Tf("disk %s has %v GB: disk_resize only grows it, size_gb must be larger", "у диска %s %v ГБ: disk_resize только увеличивает, size_gb должен быть больше", diskID, cur),
 				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
 		case float64(sizeGB) == cur:
 			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("disk %s already has %d GB: nothing to change", "у диска %s уже %d ГБ: менять нечего", diskID, sizeGB),
+				i18n.Tf("disk %s already has the requested size: size_gb must be larger than the current size",
+					"диск %s уже имеет запрошенный размер: size_gb должен быть больше текущего", diskID),
 				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
 		}
 	}
@@ -679,22 +688,38 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
-
-	disk, err := eng.Cloud.GetDisk(ctx, diskID)
+	projectID := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"), eng.Config.ProjectID)
+	disk, err := checkedDisk(provision.WithExpectedProject(ctx, projectID), eng.Cloud, diskID)
 	if err != nil {
 		return answered(s.deleteFailed("disk_delete", diskID, err)), nil
+	}
+	state := firstNonEmptyStr(strings.TrimSpace(stringArg(disk, "state")), strings.TrimSpace(stringArg(disk, "status")))
+	name := stringArg(disk, "name")
+	label := diskID
+	if name != "" {
+		label = fmt.Sprintf("%s (%s)", quoteCloud(name), diskID)
+	}
+	if statusGone(state) {
+		return answered(s.alreadyDeletedStatus("disk_delete", "", diskID, state)), nil
+	}
+	if deleting := alreadyDeleting(label, state, map[string]any{"id": diskID, "name": name, "status": state}); deleting != nil {
+		return deleting, nil
 	}
 	if vms, err := diskAttachedError(diskID, disk); err != nil {
 		return answered(errAnswer(err, map[string]any{"disk_id": diskID, "attached_vms": vms}), true), nil
 	}
 	preview := map[string]any{"message": i18n.Tf("disk_delete permanently destroys disk %s and its data.",
 		"disk_delete безвозвратно удаляет диск %s и его данные.", diskID)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		if err := eng.Cloud.DeleteDisk(ctx, diskID, eng.Config.ProjectID); err != nil {
-			return s.deleteFailed("disk_delete", diskID, fmt.Errorf(i18n.T("delete disk: %w", "удаление диска: %w"), err))
-		}
-		return toJSON(map[string]any{"status": "deleted", "disk_id": diskID}), false
-	}}, nil
+	return &Plan{
+		provenProject: stringArg(disk, "project_id"),
+		provenNames:   nonEmptyStrings(stringArg(disk, "name")),
+		Preview:       preview,
+		Execute: func(ctx context.Context) (string, bool) {
+			if err := eng.Cloud.DeleteDisk(ctx, diskID, eng.Config.ProjectID); err != nil {
+				return s.deleteFailed("disk_delete", diskID, fmt.Errorf(i18n.T("delete disk: %w", "удаление диска: %w"), err))
+			}
+			return toJSON(map[string]any{"status": "deleted", "disk_id": diskID}), false
+		}}, nil
 }
 
 func diskAttachedError(diskID string, disk map[string]any) ([]map[string]any, error) {
@@ -704,7 +729,6 @@ func diskAttachedError(diskID string, disk map[string]any) ([]map[string]any, er
 		id, name, primary := vm["id"].(string), vm["name"].(string), vm["primary"].(bool)
 		label := quoteCloud(firstNonEmptyStr(name, id))
 		names = append(names, label)
-
 		switch {
 		case !isUUID(id) && primary:
 			ways = append(ways, i18n.Tf("It is the boot disk of VM %s: it goes with the VM — whether to delete the VM, ask the person; evo vm list shows it.",
@@ -729,10 +753,6 @@ func diskAttachedError(diskID string, disk map[string]any) ([]map[string]any, er
 		strings.Join(ways, " "))
 }
 
-// diskCreatePreview is the preview of disk_create: the disk as resolved,
-// the zone (by name when the call gave one), the VM it is attached to — as
-// the call named it and by the id the name resolved to: two VMs may share
-// a name (§6, axis 4) — and its price.
 func diskCreatePreview(eng *engine.Engine, req provision.CreateDiskReq, attachTo, attachToVMID, zoneArg string) engine.CreatePreview {
 	zone := &deployplan.RefSpec{ID: req.AvailabilityZoneID}
 	if zoneArg != "" && !looksUUID(zoneArg) {
@@ -776,10 +796,15 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 			// Not available by the end of the wait: still being made.
 			cancelled = errors.Is(err, context.Canceled)
 		default:
-			// The disk as it is now, when the read names it available;
-			// else the create's answer, with its id (axis 3) and the
-			// state the wait saw.
-			if d, e := eng.Cloud.GetDisk(ctx, id); e == nil && d["id"] == id && strings.EqualFold(diskState(d), "available") {
+			d, e := eng.Cloud.GetDisk(ctx, id)
+			// An empty optional read adds nothing to the confirmed list
+			// result. Never use a non-empty card without proving its ID.
+			if e == nil && len(d) != 0 {
+				if err := validateDiskCard(d, id, callProject(ctx)); err != nil {
+					return diskRecheckFailed(res, id, err)
+				}
+			}
+			if e == nil && strings.EqualFold(diskState(d), "available") {
 				res["disk"] = d
 			} else {
 				was := maps.Clone(disk)
@@ -801,7 +826,6 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 		}
 		res["disk_id"] = id
 		res["disk_state"] = st
-
 		word := quoteCloud(st)
 		if !known {
 			word = i18n.T("in an unknown state", "в неизвестном состоянии")
@@ -813,10 +837,10 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 			res["next"] = i18n.Tf("Disk %s is %s: the platform has not made it available yet. disk_list ids=[%s] shows its state.",
 				"Диск %s — %s: платформа ещё не сделала его доступным. Состояние показывает disk_list ids=[%s].", quoteCloud(id), word, id)
 		}
-		nextStep(res, "disk_list", map[string]any{"ids": []any{id}})
+		nextStep(res, "disk_list", listByIDArgs(id))
 	}
 	if cancelled {
-		return errAnswer(fmt.Errorf("%s: %w", i18n.Tf("disk %s: the wait was cancelled, the platform goes on making it",
+		return errAnswer(fmt.Errorf(i18n.T("%s: %w", "%s: %w"), i18n.Tf("disk %s: the wait was cancelled, the platform goes on making it",
 			"диск %s: ожидание прервано, платформа продолжает создание", quoteCloud(id)), context.Canceled), res), true
 	}
 	return toJSON(res), false
@@ -830,4 +854,12 @@ func diskState(d map[string]any) string {
 	}
 	st, _ := d["status"].(string)
 	return st
+}
+
+func diskRecheckFailed(res map[string]any, id string, err error) (string, bool) {
+	delete(res, "disk")
+	res["status"] = "partial"
+	res["disk_id"] = id
+	nextStep(res, "disk_list", listByIDArgs(id))
+	return errAnswer(err, res), true
 }

@@ -6,6 +6,8 @@ package errors
 import (
 	stderrors "errors"
 	"fmt"
+
+	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 )
 
 // CLIError is a structured error carrying a machine-readable code,
@@ -70,7 +72,7 @@ func Prefix(prefix string, err error) error {
 	if stderrors.As(err, &ce) {
 		return Wrap(ce.Code, prefix+ce.Message, ce.Hint, err)
 	}
-	return fmt.Errorf("%s%w", prefix, err)
+	return fmt.Errorf(i18n.T("%s%w", "%s%w"), prefix, err)
 }
 
 // Suffix puts context after the message of err (" (X-Request-Id …)") and
@@ -78,7 +80,9 @@ func Prefix(prefix string, err error) error {
 func Suffix(err error, suffix string) error {
 	var ce *CLIError
 	if stderrors.As(err, &ce) {
-		return Wrap(ce.Code, ce.Message+suffix, ce.Hint, err)
+		out := Wrap(ce.Code, ce.Message+suffix, ce.Hint, err)
+		out.Details = ce.Details
+		return out
 	}
-	return fmt.Errorf("%w%s", err, suffix)
+	return fmt.Errorf(i18n.T("%w%s", "%w%s"), err, suffix)
 }

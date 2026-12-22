@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
 	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 	"github.com/cloud-ru/evo-cmcp/internal/pager"
@@ -70,23 +71,30 @@ func (c *Client) do(ctx context.Context, path string, q url.Values) ([]byte, int
 	return httpretry.ReadAPIResponse(req, resp, 0)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil {
+			msg = e.Error
+			if msg == "" {
+				msg = e.Message
+			}
+		} else {
+			msg = ""
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(clean)
+		}
+		if msg == "" {
+			msg = http.StatusText(status)
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Error
-	if msg == "" {
-		msg = e.Message
-	}
-	if msg == "" {
-		msg = strings.TrimSpace(string(body))
-	}
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
-	return fmt.Errorf("monitoring API %d: %s", status, msg)
+	return clierrors.CloudWithExtra("monitoring", status, msg, c.token)
 }
 
 // Series is one metric time series returned by export_metrics.
@@ -109,7 +117,7 @@ func (c *Client) ExportMetrics(ctx context.Context, match string, startMs, endMs
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(status, data, false, apiError); err != nil {
+	if err := pager.PageStatus(status, data, false, c.apiError); err != nil {
 		return nil, err
 	}
 	// An export with no matching series can have a complete, zero-byte body.
@@ -202,7 +210,7 @@ func (c *Client) ScrapeMetrics(ctx context.Context, match string) (string, error
 	if err != nil {
 		return "", err
 	}
-	if err := pager.PageStatus(status, data, false, apiError); err != nil {
+	if err := pager.PageStatus(status, data, false, c.apiError); err != nil {
 		return "", err
 	}
 	return string(data), nil

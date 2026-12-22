@@ -11,9 +11,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/cloud-ru/evo-cmcp/internal/engine"
 )
 
 func quoteCloud(s string) string { return strconv.Quote(s) }
+
+// shellQuoteCLI delegates to engine.ShellQuoteCLI so CLI command hints share
+// one quoting implementation across engine and tools.
+func shellQuoteCLI(s string) (string, bool) { return engine.ShellQuoteCLI(s) }
 
 // untrustedAnswer declares what of a tool's answer evo did not write.
 // Fields are the answer fields with that text: the answer lists those it
@@ -92,8 +98,8 @@ func serviceText(err error) bool {
 }
 
 var alwaysUntrusted = []string{"error", "warning", "warnings", "failures", "failed", "preview", "hint", "operation_id",
-	"registry_id", "vpc_id", "zone_id", "record_id", "route_id", "backup_id", "vm_id", "certificate_id", "tg_id", "repeat_of",
-	"node_pools", "certificate", "operation", "database", "user", "disk_id", "project_id"}
+	"registry_id", "vpc_id", "zone_id", "record_id", "route_id", "backup_id", "vm_id", "certificate_id", "tg_id", "repeat_of", "existing_id",
+	"node_pools", "certificate", "operation", "database", "user", "disk_id", "image_id", "rule_id", "security_group_id", "project_id", "filters", "cluster_id", "nodepool_id"}
 
 // markAlways adds to "_untrusted" of every answer the fields of
 // alwaysUntrusted it has. It stands outside every policy of the call

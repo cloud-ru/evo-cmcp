@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cloud-ru/evo-cmcp/internal/config"
+	"github.com/cloud-ru/evo-cmcp/internal/i18n"
 )
 
 const Limit = 16 << 20
@@ -300,4 +301,4 @@ func Export(dst string) (Summary, error) {
 }
 
 // ErrEmpty: there is no journal to export yet.
-var ErrEmpty = errors.New("the journal is empty")
+var ErrEmpty = i18n.Err("the journal is empty", "журнал пуст")

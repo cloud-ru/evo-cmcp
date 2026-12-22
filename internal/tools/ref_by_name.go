@@ -67,6 +67,9 @@ func securityGroupRef(ctx context.Context, eng *engine.Engine, ref string) (stri
 	}
 	sgs, err := eng.Cloud.ListSecurityGroups(ctx, eng.Config.ProjectID)
 	if err != nil {
+		if clierrors.Reason(err) == clierrors.CodeAPIError {
+			return "", err
+		}
 		return ref, nil
 	}
 	return refByName(sgs, ref, func(g *provision.SecurityGroup) string { return g.ID }, func(g *provision.SecurityGroup) string { return g.Name }, refSecurityGroup)
@@ -106,6 +109,9 @@ func (r *Registry) resolveRefs(refs []nameRef, next Handler) Handler {
 				}
 				var err error
 				if eng, err = r.authedEngine(ctx, overrides); err != nil {
+					if r.projectBound {
+						return errResult(err), true
+					}
 					// The handler builds the engine too and refuses alike.
 					return next(ctx, args)
 				}

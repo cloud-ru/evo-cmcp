@@ -31,12 +31,6 @@ import (
 // consent at the engine's gate, the table of status, the error as the
 // engine gave it, doctor's checks of this machine.
 
-// engineCommand is one engine command: the tool it calls, the tool argument
-// each of its flags gives (Flags), the flags that give none (CLIOnly) and
-// the arguments it has no flag for (Omit), each with the reason. Alias,
-// when set, says why the command is a second command of its tool: the
-// tool's own command is the one its CLISpec names. TestParity_EngineCommands
-// keeps the table, the commands and the schemas in step.
 type engineCommand struct {
 	Path    string
 	Tool    string
@@ -51,13 +45,14 @@ var engineCommands = []engineCommand{
 		Flags: map[string]string{"compose-file": "compose_file", "flavor": "flavor", "region": "region", "project-id": "project_id",
 			"image-id": "image_id", "image": "image", "disk-size": "disk_size", "force": "force", "cidr": "cidr",
 			"compose-hash": "compose_hash"},
-		CLIOnly: map[string]string{"non-interactive": "не спрашивать на терминале ни согласия, ни об удалении ВМ после Ctrl-C: у MCP нет терминала, согласие в нём — confirmed"}},
+		CLIOnly: map[string]string{"non-interactive": "не спрашивать на терминале ни согласия, ни об удалении ВМ после Ctrl-C: у MCP нет терминала, согласие в нём — confirmed"},
+		Omit:    map[string]string{"preview_token": "одноразовый токен превью для подтверждения по MCP (evo deploy спрашивает на терминале под блокировкой состояния)"}},
 	{Path: "evo status", Tool: "status",
 		// --no-refresh is refresh=false.
 		Flags: map[string]string{"no-refresh": "refresh"}},
 	{Path: "evo logs", Tool: "logs",
 		Flags:   map[string]string{"service": "service", "tail": "tail"},
-		CLIOnly: map[string]string{"follow": "журнал потоком до Ctrl-C: потоковых ответов в MCP нет (spec.md, не-цели; Q7)"}},
+		CLIOnly: map[string]string{"follow": "журнал потоком до Ctrl-C: потоковых ответов в MCP нет"}},
 	{Path: "evo destroy", Tool: "destroy",
 		Alias:   "удаляет ВМ развёртывания этого каталога (destroy без vm_id и name); ВМ по ID или имени удаляет evo vm delete",
 		CLIOnly: map[string]string{"force": "устаревший синоним --yes, скрыт из справки; удаляется в v2.0"},
@@ -71,8 +66,7 @@ var engineCommands = []engineCommand{
 		Alias: "алиас evo org projects; до v2.0 ответ Organization API с ошибкой — пометка, а не ошибка, как с v1.0"},
 	{Path: "evo whoami", Tool: "whoami"},
 	{Path: "evo agent skill", Tool: "agent_skill",
-		Flags: map[string]string{"group": "group"},
-
+		Flags:   map[string]string{"group": "group"},
 		CLIOnly: map[string]string{"read-only": "правила скилла для сервера --read-only: текст без --group — правила для агента с терминалом, у инструмента его нет"}},
 	{Path: "evo doctor", Tool: "doctor"},
 	{Path: "evo history", Tool: "history", Flags: map[string]string{"since": "since", "project-id": "project_id", "check": "check"}},
@@ -99,8 +93,6 @@ func engineCommandOf(tool string) (engineCommand, bool) {
 	return engineCommand{}, false
 }
 
-// engineCmd marks cmd as the command of the engine tool: the annotation of
-// the trees, for TestParity_CommandsAndTools.
 func engineCmd(cmd *cobra.Command, tool string) *cobra.Command {
 	if cmd.Annotations == nil {
 		cmd.Annotations = map[string]string{}
@@ -115,7 +107,13 @@ func engineCmd(cmd *cobra.Command, tool string) *cobra.Command {
 func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *tools.Caller) (string, error) {
 	t, ok := registryOf(cmd).Lookup(tool)
 	if !ok {
-		return "", fmt.Errorf("no tool %s", tool)
+		return "", fmt.Errorf(i18n.T("no tool %s", "инструмент %s недоступен"), tool)
+	}
+	if c == nil {
+		c = &tools.Caller{}
+	}
+	if flagDryRun {
+		c.DryRun = true
 	}
 	text, isErr := t.Handler(tools.WithCaller(cmd.Context(), c), args)
 	if isErr {
@@ -135,23 +133,86 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 		return text, nil
 	}
 	if c.Err != nil {
-		return text, withAnswerDetails(c.Err, text, tool)
+		return text, cliMissingBootImageHint(withAnswerDetails(c.Err, text, tool), text)
 	}
-	return text, toolError(text, commandHints(cmd, nil))
+	if tool == "deploy" && !flagJSON {
+		if resp := parseObject(text); resp["status"] == "confirmation_required" {
+			renderUpdatedPreview(cmd.ErrOrStderr(), tool, resp)
+		}
+	}
+	return text, cliMissingBootImageHint(toolError(text, commandHints(cmd, nil)), text)
 }
+
+func renderUpdatedPreview(w io.Writer, tool string, resp map[string]any) {
+	if w == nil || resp == nil {
+		return
+	}
+	p, ok := createPreview(tool, resp)
+	if !ok {
+		p = toolPreview(tool, resp)
+	}
+	if p.Summary == "" && len(p.Lines) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "%s%s%s\n", i18n.T("Updated preview: ", "Обновлённое превью: "), p.Summary, i18n.T(":", ""))
+	for _, line := range p.Lines {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
+}
+
+func cliMissingBootImageHint(err error, text string) error {
+	if flagJSON {
+		return err
+	}
+	if engine.MissingSetting(err) != "image" && !answerHasMissing(text, "image") {
+		return err
+	}
+	var ce *clerrors.CLIError
+	if stderrors.As(err, &ce) {
+		ce.Hint = i18n.T(
+			"Set image (a name from 'evo image list') or image_id in .evo.yaml ('evo init' picks one), or pass --image.",
+			"Задайте image (имя из 'evo image list') или image_id в .evo.yaml ('evo init' выберет образ сам) или передайте флаг --image.",
+		)
+	}
+	return err
+}
+
+func answerHasMissing(text, arg string) bool {
+	missing, _ := parseObject(text)["missing"].([]any)
+	for _, a := range missing {
+		if s, _ := a.(string); s == arg {
+			return true
+		}
+	}
+	return false
+}
+
+// A cancellation with VM details still has the original interrupt message
+// and no CLIError explanation or hint of its own.
+type interruptedVMError struct {
+	error
+	details map[string]any
+}
+
+func (e *interruptedVMError) Unwrap() error { return e.error }
 
 func withAnswerDetails(err error, text, tool string) error {
 	m := parseObject(text)
+	var keys []string
+	switch {
+	case tool == "deploy" && m["vm_id"] != nil:
+		keys = []string{"vm_id", "region", "status"}
+	case tool == "destroy" && m["cleanup_pending"] == true:
+		keys = []string{"vm_id", "vm_status", "floating_ip_id", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "cleanup_pending", "status"}
+	}
 	var ce *clerrors.CLIError
-	if m == nil || !stderrors.As(err, &ce) {
+	if !stderrors.As(err, &ce) && len(keys) == 0 {
 		return err
 	}
 	add := map[string]any{}
-	if tool == "destroy" && m["cleanup_pending"] == true {
-		for _, k := range []string{"vm_id", "floating_ip_id", "cleanup_pending", "status"} {
-			if v, ok := m[k]; ok && !(k == "status" && v == "error") {
-				add[k] = v
-			}
+	for _, k := range keys {
+		if v, ok := m[k]; ok && !(k == "status" && v == "error") {
+			add[k] = v
 		}
 	}
 	if m["access_denied"] == true {
@@ -160,13 +221,23 @@ func withAnswerDetails(err error, text, tool string) error {
 	if marked, ok := m["_untrusted"].([]any); ok && len(marked) > 0 {
 		add["_untrusted"] = marked
 		for _, f := range marked {
-			if k, _ := f.(string); k != "" {
-				add[k] = m[k]
+			if k, _ := f.(string); k != "" && k != "error" && k != "hint" {
+				if v, exists := m[k]; exists {
+					add[k] = v
+				}
 			}
 		}
 	}
 	if len(add) == 0 {
 		return err
+	}
+	if ce == nil {
+		if stderrors.Is(err, context.Canceled) {
+			return &interruptedVMError{err, add}
+		}
+		ce = clerrors.Wrap(clerrors.Reason(err), err.Error(), "", err)
+		ce.Details = add
+		return ce
 	}
 	details := make(map[string]any, len(ce.Details)+len(add))
 	for k, v := range ce.Details {
@@ -187,10 +258,18 @@ func withAnswerDetails(err error, text, tool string) error {
 func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(context.Context, string, *confirm.Preview) (bool, error) {
 	return func(ctx context.Context, answer string, human *confirm.Preview) (bool, error) {
 		var p confirm.Preview
+		resp := parseObject(answer)
 		if human != nil {
 			p = *human
+			p.Lines = append(p.Lines, deployPortRuleLines(tool, resp["port_rules"])...)
+			if tool == "deploy" {
+				if fipName, _ := resp["floating_ip_name"].(string); fipName != "" {
+					if line := engine.RedeployFloatingIPLine(fipName); line != "" {
+						p.Lines = append(p.Lines, line)
+					}
+				}
+			}
 		} else {
-			resp := parseObject(answer)
 			p = toolPreview(tool, resp)
 			if cp, ok := createPreview(tool, resp); ok {
 				p = cp
@@ -200,13 +279,15 @@ func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(contex
 		p.Details = json.RawMessage(answer)
 		opts := confirm.Options{Yes: yes, DryRun: flagDryRun, NoPrompt: noPrompt, JSON: flagJSON,
 			Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
-		if interrupted, cut := parseObject(answer)["interrupted"]; cut {
+		if interrupted, cut := resp["interrupted"]; cut {
 			// The question names an address an earlier run asked for with
 			// no answer: only a person says whether to reserve another, as
 			// for a cut call of a tool (invokeTool).
 			opts.PersonOnly = true
-			opts.Hint = cutCallHint(cmd, interrupted)
-			opts.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, tool, nil, interrupted) }
+			opts.Hint = cutCallHint(cmd, interrupted, nil)
+			if m, _ := interrupted.(map[string]any); tool != "deploy" || m["floating_ip"] == nil {
+				opts.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, tool, nil, interrupted) }
+			}
 		}
 		return confirm.Ask(ctx, p, opts)
 	}
@@ -234,19 +315,30 @@ func newDeployCmd() *cobra.Command {
 		Short: i18n.T("Deploy a docker-compose project to a Cloud.ru VM", "Развернуть docker-compose проект на ВМ Cloud.ru"),
 		Long: i18n.T(`Deploy a docker-compose project to a Cloud.ru VM.
 
+The new VM is named evo-<project_name>. For example, 'project_name: Store API'
+in .evo.yaml gives evo-store-api. If no project name is configured, evo uses
+the current directory's name. Running from shop then gives evo-shop.
+
 The first run creates a VM with a floating IP, opens the compose file's ports
 in the zone's security group, installs Docker, uploads the compose file and
 runs 'docker compose up -d'. Before the VM is created it shows a preview with
 the price (the Cloud.ru price calculation, else evo's estimate) and asks for
 confirmation: a question on the terminal, --yes to agree in advance,
---dry-run for the preview only. A repeated run updates the same VM if the
+--dry-run for the preview only. The preview lists which port rules deploy
+will create or reuse and which existing rules cleanup will keep. A repeated run updates the same VM if the
 compose file changed (with --force, even if it did not).`, `Развернуть docker-compose проект на ВМ Cloud.ru.
+
+Имя новой ВМ — evo-<project_name>. Например, строка 'project_name: Store API'
+в .evo.yaml даёт имя evo-store-api. Если имя проекта не задано, evo берёт
+имя текущего каталога. При запуске из каталога shop получится evo-shop.
 
 Первый запуск создаёт ВМ с floating IP, открывает порты из compose-файла в
 группе безопасности зоны, ставит Docker, загружает compose-файл и выполняет
 'docker compose up -d'. Перед созданием ВМ показывается превью с ценой
 (расчёт Cloud.ru, иначе оценка evo) и запрашивается подтверждение: вопрос на
-терминале, --yes — согласие заранее, --dry-run — только превью. Повторный
+терминале, --yes — согласие заранее, --dry-run — только превью. В превью
+видно, какие правила портов deploy создаст, какие использует и какие
+существующие правила сохранятся при удалении развёртывания. Повторный
 запуск обновляет ту же ВМ, если compose-файл изменился (с --force — и без
 изменений).`),
 		Example: i18n.T(`  evo deploy --dry-run
@@ -263,6 +355,9 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 			values := map[string]any{"compose-file": composeFile, "flavor": flavor, "region": region, "project-id": projectID,
 				"image-id": imageID, "image": image, "disk-size": float64(diskSize), "force": force, "cidr": cidr, "compose-hash": composeHash}
 			callArgs := engineArgs(cmd, "evo deploy", values)
+			if flagConfirmPreview != "" {
+				callArgs["preview_token"] = flagConfirmPreview
+			}
 			c := &tools.Caller{Printer: cmdPrinter(cmd), Gate: engineGate(cmd, "deploy", flagYes, nonInteractive), Yes: flagYes,
 				DryRun: flagDryRun, NonInteractive: nonInteractive}
 			_, err := callEngineTool(cmd, "deploy", callArgs, c)
@@ -288,11 +383,10 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 		"Хеш compose-файла, для которого дано --yes (next_args незаконченного deploy); другой файл — не развёртывать, спросить снова"))
 	cmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, i18n.T("Never prompt; creating a VM, and updating the VM of an existing deployment, then requires --yes",
 		"Никогда не спрашивать; тогда и для создания ВМ, и для обновления ВМ развёртывания нужен --yes"))
+	cmd.PersistentFlags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Confirmation code for an updated floating IP selection from an earlier preview",
+		"Код подтверждения обновлённого выбора floating IP из прошлого предпросмотра"))
+	_ = cmd.PersistentFlags().MarkHidden("confirm-preview")
 
-	// evo deploy is an action and the group of the deploy wizard (plan,
-	// apply, list: the trees add them) at once (spec.md R7): an argument
-	// that is no subcommand ('evo deploy pln') is "unknown command", as it
-	// was with cobra.NoArgs, now with a suggestion.
 	cmd.SuggestionsMinimumDistance = 2
 	cmd.Args = unknownSubcommand
 
@@ -329,8 +423,9 @@ func newStatusCmd() *cobra.Command {
 state from one request to Cloud.ru (at most 8 s). A VM deleted outside evo
 (in the console) shows as not found in the cloud: 'evo destroy' removes its
 record. If the cloud cannot be asked (no key, network, API error), status
-still shows the local state and says why the cloud was not checked. status
-never changes the state.
+still shows the local state and says why the cloud was not checked. If the
+VM card lacks the requested ID, status returns API_ERROR. The local state
+is never changed.
 
 --no-refresh: the local state only, no request. With --json the answer adds
 cloud_checked, cloud_state, not_found_in_cloud, cloud_error and cloud_reason.`,
@@ -339,7 +434,8 @@ cloud_checked, cloud_state, not_found_in_cloud, cloud_error and cloud_reason.`,
 консоли), показывается как не найденная в облаке: 'evo destroy' уберёт её
 запись. Если облако спросить не удалось (нет ключа, сети, ошибка API),
 status всё равно показывает локальное состояние и пишет, почему облако не
-проверено. state команда не меняет.
+проверено. Если в карточке ВМ нет запрошенного ID, status возвращает
+API_ERROR. Команда не меняет локальную запись.
 
 --no-refresh — только локальный state, без запроса. С --json в ответе
 добавляются cloud_checked, cloud_state, not_found_in_cloud, cloud_error и
@@ -609,11 +705,6 @@ func newProjectListCmd() *cobra.Command {
 			switch {
 			case err == nil:
 			case tools.OrganizationAnswered(c.Err):
-				// The Organization API answered with an error: since v1.0
-				// this command takes any such answer as "the key cannot
-				// list projects" — a note and the active project, exit 0
-				// (QA r3 C3); org_projects does so for 400, 403 and 404.
-				// So until v2.0.
 				cfg, cerr := resolveConfig(printer, scopeOverrides())
 				if cerr != nil {
 					return cerr
@@ -664,17 +755,25 @@ func renderProjectList(p *output.Printer, _ io.Writer, text string) error {
 	}
 	if len(answer.Projects) == 0 {
 		p.Success(i18n.T("The key sees no projects.", "Ключ не видит ни одного проекта."))
+		if answer.Active != "" {
+			p.Success(i18n.Tf("Active project: %s", "Активный проект: %s", answer.Active))
+		}
 		return nil
 	}
 	rows := make([][]string, len(answer.Projects))
+	activeShown := false
 	for i, pr := range answer.Projects {
 		id := pr.ID
 		if id == answer.Active {
 			id += " *"
+			activeShown = true
 		}
 		rows[i] = []string{id, pr.Name, pr.Status}
 	}
 	p.Table([]string{"ID", i18n.T("Name", "Имя"), i18n.T("Status", "Статус")}, rows)
+	if answer.Active != "" && !activeShown {
+		p.Success(i18n.Tf("Active project: %s", "Активный проект: %s", answer.Active))
+	}
 	return nil
 }
 

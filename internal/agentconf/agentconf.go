@@ -73,6 +73,10 @@ func plainValue(v any) any {
 			out[i] = s
 		}
 		return out
+	case json.RawMessage:
+		var out any
+		_ = json.Unmarshal(v, &out)
+		return out
 	}
 	return v
 }

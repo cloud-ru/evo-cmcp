@@ -7,23 +7,25 @@ import (
 	"strings"
 
 	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/cloud-ru/evo-cmcp/internal/provision"
 )
 
 func DeleteWayOut(status, id string) (warning, hint string) {
-	switch up := strings.ToUpper(status); {
-	case PassingDeleteState(status):
+	trimmed := strings.TrimSpace(status)
+	switch up := strings.ToUpper(trimmed); {
+	case PassingDeleteState(trimmed):
 		return i18n.Tf("it is still being created (%s): Cloud.ru refuses the delete until it is ready",
-				"он ещё создаётся (%s): Cloud.ru не удалит его, пока он не будет готов", status),
+				"он ещё создаётся (%s): Cloud.ru не удалит его, пока он не будет готов", trimmed),
 			i18n.Tf("Cloud.ru does not delete a resource while it is being created (%s): wait until it is ready, then delete it again.",
-				"Cloud.ru не удаляет ресурс, пока он создаётся (%s): дождитесь, пока он будет готов, и повторите удаление.", status)
+				"Cloud.ru не удаляет ресурс, пока он создаётся (%s): дождитесь, пока он будет готов, и повторите удаление.", trimmed)
 	case up == "DELETING":
-		return i18n.Tf("Cloud.ru is already deleting it (%s); ", "Cloud.ru уже удаляет его (%s); ", status) + FailedDeleteNote(id),
+		return i18n.Tf("Cloud.ru is already deleting it (%s); ", "Cloud.ru уже удаляет его (%s); ", trimmed) + FailedDeleteNote(id),
 			i18n.Tf("Cloud.ru is already deleting it (%s): wait and check that it is gone; if it stays %s, delete it in the Cloud.ru console, or contact Cloud.ru support with its id %q.",
-				"Cloud.ru уже удаляет его (%s): подождите и проверьте, что его нет; если он остаётся в %s, удалите его в консоли Cloud.ru или обратитесь в поддержку Cloud.ru с его id %q.", status, status, id)
+				"Cloud.ru уже удаляет его (%s): подождите и проверьте, что его нет; если он остаётся в %s, удалите его в консоли Cloud.ru или обратитесь в поддержку Cloud.ru с его id %q.", trimmed, trimmed, id)
 	case finalDeleteStates[up]:
-		return i18n.Tf("it is in %s: ", "он в состоянии %s: ", status) + FailedDeleteNote(id),
+		return i18n.Tf("it is in %s: ", "он в состоянии %s: ", trimmed) + FailedDeleteNote(id),
 			i18n.Tf("Cloud.ru does not delete a resource in %s through its API: delete it in the Cloud.ru console, or contact Cloud.ru support with its id %q.",
-				"Cloud.ru не удаляет ресурс в состоянии %s через API: удалите его в консоли Cloud.ru или обратитесь в поддержку Cloud.ru с его id %q.", status, id)
+				"Cloud.ru не удаляет ресурс в состоянии %s через API: удалите его в консоли Cloud.ru или обратитесь в поддержку Cloud.ru с его id %q.", trimmed, id)
 	}
 	return "", ""
 }
@@ -39,10 +41,12 @@ func FailedDeleteNote(id string) string {
 var finalDeleteStates = map[string]bool{"FAILED": true, "ERROR": true, "ERROR_DELETING": true}
 
 // FinalDeleteState reports whether status is one of finalDeleteStates.
-func FinalDeleteState(status string) bool { return finalDeleteStates[strings.ToUpper(status)] }
+func FinalDeleteState(status string) bool {
+	return finalDeleteStates[strings.ToUpper(strings.TrimSpace(status))]
+}
 
 func PassingDeleteState(status string) bool {
-	switch strings.ToUpper(status) {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
 	case "DEPLOYING", "CREATING", "PROVISIONING":
 		return true
 	}
@@ -50,9 +54,5 @@ func PassingDeleteState(status string) bool {
 }
 
 func DeletingState(status string) bool {
-	switch strings.ToUpper(status) {
-	case "DELETING", "ERASING":
-		return true
-	}
-	return false
+	return provision.DeletingState(status)
 }

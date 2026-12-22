@@ -224,11 +224,6 @@ func runConfigure(ctx context.Context, opts configureOptions, con *console, prin
 	if con.interactive {
 		fmt.Fprintf(con.out, i18n.T("Configuring profile %q in %s\n", "Настройка профиля %q в %s\n"), name, config.Dir())
 	}
-	// No terminal and no flag at all: nothing to change. With a stored key
-	// this used to re-save the profile unchanged and answer «Профиль
-	// сохранён» with exit 0 — in CI a forgotten --secret-stdin went
-	// unnoticed (QA r4 Q11). --project-id or --region alone still update
-	// just them with the stored key.
 	if !con.interactive && !opts.secretStdin && opts.keyID == "" && opts.projectID == "" && opts.region == "" {
 		return errNeedKey()
 	}
@@ -341,9 +336,6 @@ type orgProject struct {
 	Status string `json:"status"`
 }
 
-// listProjects calls the Organization API with an IAM token and reads
-// every page (#98): the answer carries next_page_token, the next request
-// sends page_token (api.op.v3.yaml).
 func listProjects(ctx context.Context, token string) ([]orgProject, error) {
 	var all []orgProject
 	// An empty page ends the list of the Organization API (IAM-10).
@@ -368,6 +360,7 @@ func listProjectsPage(ctx context.Context, token, pageToken string) ([]orgProjec
 	if err != nil {
 		return nil, "", err
 	}
+	clerrors.RegisterProcessSecret(token)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := orgClient.Do(req)
 	if err != nil {
@@ -390,11 +383,16 @@ func listProjectsPage(ctx context.Context, token, pageToken string) ([]orgProjec
 			code = clerrors.CodeAuthFailed
 		}
 		msg := i18n.Tf("listing projects failed with status %d", "не удалось получить список проектов: статус %d", resp.StatusCode)
-		var apiErr struct {
-			Message string `json:"message"`
-		}
-		if json.Unmarshal(body, &apiErr) == nil && apiErr.Message != "" {
-			msg += ": " + apiErr.Message
+		clean := clerrors.SanitizeCloudBodyWithExtra(string(body), token)
+		if clerrors.IsOmittedBody(clean) {
+			msg += ": " + clean
+		} else {
+			var apiErr struct {
+				Message string `json:"message"`
+			}
+			if json.Unmarshal([]byte(clean), &apiErr) == nil && apiErr.Message != "" {
+				msg += ": " + clerrors.SanitizeCloudBodyWithExtra(apiErr.Message, token)
+			}
 		}
 		// Observed 2026-10-14: for a service account the API answers
 		// 400 "(user_id) is invalid argument: user not found".
@@ -463,7 +461,7 @@ func chooseProject(ctx context.Context, token, current string, con *console, pri
 		}
 		ids := make([]string, len(projects))
 		for i, p := range projects {
-			ids[i] = p.ID + " (" + p.Name + ")"
+			ids[i] = strconv.Quote(p.ID) + " (" + output.SanitizeCell(p.Name) + ")"
 		}
 		return "", clerrors.New(clerrors.CodeConfigInvalid, i18n.T("several projects available, none selected",
 			"доступно несколько проектов, ни один не выбран"),
@@ -563,7 +561,10 @@ func configureZones(ctx context.Context, eng *engine.Engine) ([]*provision.Avail
 	reg.SetStateDir(eng.StateDir)
 	t, ok := reg.Lookup("list_zones")
 	if !ok {
-		return nil, stderrors.New("no tool list_zones")
+		return nil, stderrors.New(i18n.T("no tool list_zones", "инструмент list_zones недоступен"))
+	}
+	if flagDryRun {
+		ctx = tools.WithCaller(ctx, &tools.Caller{DryRun: true})
 	}
 	text, isErr := t.Handler(ctx, map[string]any{})
 	if isErr {
