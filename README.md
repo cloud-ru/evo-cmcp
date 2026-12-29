@@ -1,6 +1,6 @@
-# evo CMCP — CLI и MCP-сервер для Cloud.ru Evolution
+# evo CMCP — консольная утилита и MCP-сервер для Cloud.ru Evolution
 
-**evo CMCP** — CLI и MCP-сервер для [Cloud.ru Evolution](https://cloud.ru).
+**evo CMCP** — консольная утилита и MCP-сервер для [Cloud.ru Evolution](https://cloud.ru).
 Один инструмент управляет облаком и для человека, и для AI-агента:
 виртуальные машины, диски, сети и балансировщики, DNS, Managed Kubernetes,
 PostgreSQL, Kafka, Redis, Object Storage, секреты и сертификаты, Artifact
@@ -8,7 +8,7 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 командой. Команда — `evo`. Страницы входа `evo login` в браузере называются
 **Evolution CMCP** — это тот же evo.
 
-- **CLI для человека и скриптов**: `evo vm list`, `evo deploy`,
+- **консольная утилита для человека и скриптов**: `evo vm list`, `evo deploy`,
   `evo k8s kubeconfig …`; у каждой команды есть `--json` и
   [стабильные коды выхода](docs/exit-codes.md).
 - **MCP-сервер для AI-агентов** (Claude Code, Cursor и др.): `evo mcp` по stdio
