@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package auth
@@ -14,11 +15,11 @@ import (
 	"time"
 	"weak"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // fallbackTokenTTL is the lifetime assumed when the IAM answer names none;
@@ -36,8 +37,10 @@ const minAcceptableTTL = 10 * time.Minute
 
 // Credentials is a service account access key: key ID and secret.
 type Credentials struct {
-	KeyID     string
-	Secret    string
+	KeyID  string
+	Secret string
+	// ExpiresAt is the key's term when evo login made it (the profile);
+	// zero when unknown. Only the text of a refusal reads it (R-26).
 	ExpiresAt time.Time
 }
 
@@ -141,6 +144,8 @@ func alive() []weak.Pointer[IAMProvider] {
 	return kept
 }
 
+// forgetRejected is told by httpretry the bearer token of a request a
+// service answered 401 to (G140-3): every live provider forgets it.
 func forgetRejected(token string) {
 	liveMu.Lock()
 	live = alive()
@@ -195,6 +200,9 @@ func (p *IAMProvider) Exchanges() int {
 	return p.exchanges
 }
 
+// NoKeyHint is the one hint of «no key» (the texts brief, item 7): the
+// error of a command without a key, doctor's check of the key and the
+// generic hint of a refused key of a tool.
 func NoKeyHint() string {
 	if halfEnvKey() != "" {
 		return i18n.T("Set both variables, or unset the one to use the profile; no profile with a key — evo login.",
@@ -204,11 +212,18 @@ func NoKeyHint() string {
 		"Выполните evo login (вход через браузер, нужен человек) или evo configure либо задайте CLOUDRU_KEY_ID и CLOUDRU_SECRET: переменные важнее профиля.")
 }
 
+// RefusedKeyHint is the hint of a key that is set but refused or expired
+// (AUTH_FAILED, AUTH_EXPIRED) when the refusal brings none of its own: the
+// same key will not do, unlike NoKeyHint's «no key» («Риск», #1029).
 func RefusedKeyHint() string {
 	return i18n.T("Retrying with the same key will not help. For a new key: evo login (a sign-in in the browser, a person is needed) or evo configure.",
 		"Повтор тем же ключом не поможет. Новый ключ — evo login (вход через браузер, нужен человек) или evo configure.")
 }
 
+// forbiddenKeyHint is added to the hint of a key IAM answered 403: a
+// refusal of access, not a wrong key — a person checks the account. What
+// the 403 means at the exchange is a hypothesis until a probe: the runs saw
+// only 401 («Риск», conclusion 68).
 func forbiddenKeyHint() string {
 	return i18n.T("IAM answered 403, a refusal of access, not a wrong key: if the key should work, ask the administrator of the project to check the service account and its keys (Service accounts in the Cloud.ru console).",
 		"IAM ответил 403 — это отказ в доступе, а не неверный ключ: если ключ должен работать, попросите администратора проекта проверить сервисный аккаунт и его ключи («Сервисные аккаунты» в личном кабинете Cloud.ru).")
@@ -232,6 +247,9 @@ func ErrNoCredentials() error {
 	return clerrors.New(clerrors.CodeAuthRequired, msg, NoKeyHint())
 }
 
+// halfEnvKey names a half of the key pair in the environment: the key is
+// taken from the environment only as a pair, else from the profile, and
+// one variable alone read as «no key» (findings ledger 1.8, № 130).
 func halfEnvKey() string {
 	set, missing := config.HalfEnvKey()
 	if set == "" {
@@ -268,6 +286,8 @@ func (p *IAMProvider) Token(ctx context.Context) (Token, error) {
 		return Token{}, err
 	}
 
+	// Pre-flight: reject tokens with very short TTL. A deadline, so on the
+	// wall clock (IsValid); TTL only prints what is left (FB140-5).
 	if !tok.IsValid(minAcceptableTTL) {
 		return Token{}, clerrors.New(
 			clerrors.CodeAuthExpired,
@@ -357,6 +377,9 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		// A key past its term: a person issues the next one, and a retry
+		// would only refuse again (R-26). The reason stays that of any
+		// refused key.
 		if exp := p.creds.ExpiresAt; !exp.IsZero() && !clock.Now().Before(exp) {
 			ce := clerrors.New(clerrors.CodeAuthFailed,
 				i18n.Tf("the term of the access key expired %s (IAM status %d)", "срок ключа доступа истек %s (статус IAM %d)",
@@ -366,6 +389,10 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 			ce.Details = map[string]any{"key_expired": true, "http_status": resp.StatusCode}
 			return Token{}, false, ce
 		}
+		// 401 and 403 are one reason — a person is needed either way — and
+		// http_status with the hint tell the agent which way: the key itself,
+		// or the key IAM knows but does not let in («Риск», conclusion 36
+		// п. 3).
 		hint := rejectedKeyHint()
 		if resp.StatusCode == http.StatusForbidden {
 			hint += " " + forbiddenKeyHint()
@@ -379,14 +406,21 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 		return Token{}, false, ce
 	}
 	if resp.StatusCode != http.StatusOK {
+		code := clerrors.CodeAPIError
+		if resp.StatusCode == http.StatusTooManyRequests {
+			code = clerrors.CodeAPIRateLimited
+		}
 		return Token{}, resp.StatusCode >= 500, clerrors.New(
-			clerrors.CodeAPIError,
+			code,
 			i18n.Tf("IAM token exchange failed with status %d", "не удалось получить токен IAM: статус %d", resp.StatusCode),
 			i18n.T("Retry later; if it persists, verify the key ID and secret",
 				"Повторите позже; если ошибка не уходит, проверьте Key ID и секрет"),
 		)
 	}
 
+	// The spec (iam-gw-public) names the fields accessToken/expiresIn; the
+	// live answer has used access_token/expires_in. Both are read
+	// (api-contract §4.12).
 	var result struct {
 		AccessToken      string `json:"access_token"`
 		ExpiresIn        int    `json:"expires_in"` // seconds
@@ -426,6 +460,10 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 	if exp, ok := jwtExpiry(result.AccessToken); ok && exp.Before(expires) {
 		expires = exp
 	}
+	// Round(0) drops the monotonic reading: the deadline is the wall
+	// clock's. The monotonic clock stands still while the host sleeps or a
+	// VM is paused, and a long-lived MCP server kept an expired token as
+	// valid after the pause (G140-3).
 	return Token{Value: result.AccessToken, ExpiresAt: expires.Round(0)}, false, nil
 }
 

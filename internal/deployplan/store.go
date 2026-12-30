@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package deployplan implements the two-phase deploy used by the MCP wizard:
@@ -23,13 +24,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // planTTL bounds how long a plan_id stays valid between plan and apply.
@@ -45,10 +46,13 @@ type FlavorSpec struct {
 	RAMGB int    `json:"ram_gb"`
 	// FreeTier: the flavor of the free tier — the API's zero price for it
 	// is the price, not a failure (QuoteVM).
-	FreeTier bool   `json:"free_tier,omitempty"`
-	Share    string `json:"cpu_share,omitempty"`
-	GPU      int    `json:"gpu,omitempty"`
-	Spot     bool   `json:"spot,omitempty"`
+	FreeTier bool `json:"free_tier,omitempty"`
+	// Share, GPU and Spot are what the catalogue says beyond the size
+	// (release plan 1.5, С5): the guaranteed share of a vCPU ("1:10"), the
+	// GPUs, an interruptible type; zero when it does not say them.
+	Share string `json:"cpu_share,omitempty"`
+	GPU   int    `json:"gpu,omitempty"`
+	Spot  bool   `json:"spot,omitempty"`
 }
 
 // RefSpec is an id+name reference (image, zone).
@@ -142,6 +146,9 @@ type Plan struct {
 	Warnings        []string         `json:"warnings"`
 	ComposeRequired bool             `json:"compose_required"`
 
+	// Owned are the VMs the folder's state records (D73): Apply adopts a VM
+	// with the plan's name only if it is one of them or was made after the
+	// plan (a lost answer of its create). Filled by the caller, not saved.
 	Owned []string `json:"-"`
 	// FloatingIPName, when set, is the name Apply gives the VM's floating
 	// IP instead of the plan's own: a mark of the folder already holds that
@@ -215,17 +222,20 @@ type Plan struct {
 	MetaStatic  map[string]string `json:"meta_static,omitempty"` // image_metadata fields sent verbatim (no generated password; the caller's image_metadata values as given)
 	PublicKey   string            `json:"public_key,omitempty"`  // user public key (safe to persist)
 	// Access provenance persisted at plan time (no secrets).
-	CallerSSHKey         bool        `json:"caller_ssh_key,omitempty"`
-	SSHKeyFingerprint    string      `json:"ssh_key_fingerprint,omitempty"`
-	SSHKeyFields         []string    `json:"ssh_key_fields,omitempty"`
-	SSHKeyFieldsComplete bool        `json:"ssh_key_fields_complete,omitempty"`
-	MetaSchemaVerified   bool        `json:"meta_schema_verified,omitempty"`
-	CallerMetaKey        bool        `json:"caller_meta_key,omitempty"`
-	CallerMetaPassword   bool        `json:"caller_meta_password,omitempty"`
-	SensitiveFields      []string    `json:"sensitive_fields,omitempty"`
-	UserKeysHash         string      `json:"user_keys_hash,omitempty"`
-	SourceParams         Params      `json:"source_params,omitempty"` // the request that produced this plan (for patch/re-plan)
-	FIPPreview           *FIPPreview `json:"fip_preview,omitempty"`   // last observed floating IP preview for CLI re-confirmation
+	CallerSSHKey         bool     `json:"caller_ssh_key,omitempty"`
+	SSHKeyFingerprint    string   `json:"ssh_key_fingerprint,omitempty"`
+	SSHKeyFields         []string `json:"ssh_key_fields,omitempty"`
+	SSHKeyFieldsComplete bool     `json:"ssh_key_fields_complete,omitempty"`
+	MetaSchemaVerified   bool     `json:"meta_schema_verified,omitempty"`
+	CallerMetaKey        bool     `json:"caller_meta_key,omitempty"`
+	CallerMetaPassword   bool     `json:"caller_meta_password,omitempty"`
+	SensitiveFields      []string `json:"sensitive_fields,omitempty"`
+	// UserKeysHash is the hash of the keys of .evo/user_authorized_keys the
+	// plan showed (user_ssh_keys): deploy_apply appends the keys it reads
+	// then only when they are these (R-68, as compose_hash for deploy).
+	UserKeysHash string      `json:"user_keys_hash,omitempty"`
+	SourceParams Params      `json:"source_params,omitempty"` // the request that produced this plan (for patch/re-plan)
+	FIPPreview   *FIPPreview `json:"fip_preview,omitempty"`   // last observed floating IP preview for CLI re-confirmation
 }
 
 // newPlanID returns a short random plan identifier.
@@ -283,6 +293,7 @@ func Save(stateDir string, p *Plan) error {
 	if err != nil {
 		return err
 	}
+	// The rename replaces a link in a cloned .evo/, not its target (R-67).
 	return config.WriteFileAtomic(filepath.Join(dir, p.PlanID+".json"), data, 0o600)
 }
 
@@ -357,6 +368,9 @@ func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool)
 	if admits != nil {
 		p.ProjectID = projectscope.Canonical(p.ProjectID)
 	}
+	// deploy_plan sets expires_at on every plan it saves: a plan without it
+	// came from elsewhere (a repository with .evo/ in it) and is refused as
+	// expired (audit Fable 1.8, FB180-7).
 	if p.ExpiresAt.IsZero() {
 		if cli {
 			return nil, fmt.Errorf(i18n.T("plan %q has no expires_at: evo deploy plan did not make it; run evo deploy plan again",
@@ -365,7 +379,7 @@ func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool)
 		return nil, fmt.Errorf(i18n.T("plan %q has no expires_at: deploy_plan did not make it; run deploy_plan again",
 			"у плана %q нет expires_at: его составил не deploy_plan; снова выполните deploy_plan"), planID)
 	}
-	if time.Now().After(p.ExpiresAt) {
+	if clock.Now().After(p.ExpiresAt) {
 		if cli {
 			return nil, fmt.Errorf(i18n.T("plan %q expired at %s; run evo deploy plan again",
 				"срок действия плана %q истёк %s. Снова выполните evo deploy plan"), planID, p.ExpiresAt.Format(time.RFC3339))
@@ -550,7 +564,7 @@ func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, 
 		if _, _, confirmed := p.ConfirmedCreatedVM(); !confirmed {
 			continue
 		}
-		if p.ExpiresAt.IsZero() || time.Now().After(p.ExpiresAt) {
+		if p.ExpiresAt.IsZero() || clock.Now().After(p.ExpiresAt) {
 			continue
 		}
 		if admits != nil {

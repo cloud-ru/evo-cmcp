@@ -1,6 +1,15 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package login is evo login and evo logout (release plan 1.8, B-3;
+// contract B-1): the person signs in to Cloud.ru in a browser (OpenID
+// Connect, PKCE, a loopback redirect), chooses the project, whom the key is
+// for and its term on a consent page evo serves on the loopback, and evo,
+// with the person's token, makes or reuses the service account, grants it
+// the project role until the key's term, creates the key last and keeps it
+// in the profile. A failure after a write undoes what this login made
+// («Риск», R-44). The person's tokens stay in memory.
 package login
 
 import (
@@ -9,12 +18,14 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 )
 
+// Config is where the login goes and what it may use. Production comes from
+// Default; the tests point it at the world of B-2 (internal/loginworld).
 type Config struct {
 	// Issuer is the OpenID Connect issuer; Trusted checks every address the
 	// discovery document names (auth.TrustedOIDCURL).
@@ -43,7 +54,11 @@ type Config struct {
 	// none.
 	LockPath string
 	// Now is the clock of the answer's values (key's term, login date).
-	Now       func() time.Time
+	Now func() time.Time
+	// IntentDir is the directory of intents that keeps the login's intent
+	// from its first write to the answer (findings ledger 1.8, № 37): the
+	// configuration directory's, which doctor reads from any folder
+	// («Риск», conclusion 75); "" keeps none.
 	IntentDir string
 	// Remote: the terminal is over SSH, so the person's browser is likely
 	// on another computer and cannot reach this one's 127.0.0.1 (P1).
@@ -57,6 +72,8 @@ func Default(say func(message, url string), open func(string) error) Config {
 		OrgBase: "https://organization.api.cloud.ru", AdminBase: "", KeyToken: auth.IAMEndpoint,
 		HTTP:  &http.Client{Timeout: 30 * time.Second, Transport: httpretry.UserAgent(nil), CheckRedirect: noRedirects},
 		Ports: auth.LoginRedirectPorts[:], Open: open, Say: say,
+		// wall-clock: the person has five minutes to sign in and choose
+		// (contract B-1, section 1).
 		Wait:               5 * time.Minute,
 		PreviewRoleTimeout: defaultPreviewRoleTimeout,
 		Now:                clock.Now,

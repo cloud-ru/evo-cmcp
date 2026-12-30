@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -11,8 +12,8 @@ import (
 	"net/url"
 	"slices"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/secretsent"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 // CreateImageReq creates a VM image from an existing boot disk
@@ -78,6 +79,9 @@ type ImageAZTarget struct {
 // "created", so poll GetImage afterwards — building runs at roughly 0.7 GB per
 // minute.
 func (a *CloudRuAdapter) CreateImage(ctx context.Context, req CreateImageReq) (map[string]any, error) {
+	// A cloud-init template carries passwords and keys, and a default of a
+	// field may be one: a refusal that echoes the request shows by its
+	// class only (secretsent; Астра #2257; «Риск», conclusion 382).
 	if req.UserDataTemplate != "" || slices.ContainsFunc(req.ImageMetadata, func(f ImageMetadataInput) bool { return f.DefaultValue != "" }) {
 		secretsent.Mark(ctx)
 	}

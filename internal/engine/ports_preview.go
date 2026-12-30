@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -8,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 )
 
 // AddPorts names on the preview the ports a call opens in the VM's
@@ -44,6 +45,11 @@ func (p *CreatePreview) SetMarketplace(marketplace bool) {
 	p.warnWizard()
 }
 
+// warnWizard: a Marketplace image may serve an installation wizard on
+// 80/443 until the setup is finished (one image seen so, «Риск»,
+// conclusion 73); open to anyone, whoever comes first finishes
+// it (plan 1.8, the owner's decisions of 10.11 on «Риск», conclusion 36
+// п. 7). Said once, whichever of AddPorts and SetMarketplace comes last.
 func (p *CreatePreview) warnWizard() {
 	if p.marketplace && p.webAnywhere && !p.wizardSaid {
 		p.wizardSaid = true

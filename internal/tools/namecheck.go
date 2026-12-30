@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -11,12 +12,12 @@ import (
 	"slices"
 	"strings"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/receipt"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/receipt"
 )
 
 // namedResources requires a name on every row before deciding that a name
@@ -33,6 +34,12 @@ func namedResources(items []map[string]any, err error) ([]map[string]any, error)
 	return items, nil
 }
 
+// takenName finds a listed resource (cluster, registry) named name that is
+// not gone. kafka_create with a name in use made a second billable cluster
+// of the same name (rc 0 "creating"), which the API would not even delete
+// while it was DEPLOYING (release audit, L-32); ar_create did the same with
+// a registry (L-18). Names in Cloud.ru are not unique, so the create tools
+// check the list themselves. Returns the id and status of the first match.
 func takenName(items []map[string]any, name string) (id, status string, ok bool) {
 	for _, m := range items {
 		if n, _ := m["name"].(string); n != name {
@@ -176,6 +183,11 @@ func uniqueLiveMatchMode(items []map[string]any, name string, requireID bool, st
 	return match, nil
 }
 
+// statusGone reports a status that means the resource is gone though the
+// API still lists or reads it: DELETED, or ERASED, in which Cloud.ru keeps a
+// DBaaS cluster readable after its deletion (Grok live run on 1.3.0, N1).
+// The one rule of the name check (takenName), the stack's name lookups and
+// the delete plan (deletePlan, D26/D44).
 func statusGone(status string) bool {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
 	case "DELETED", "ERASED":
@@ -184,6 +196,11 @@ func statusGone(status string) bool {
 	return false
 }
 
+// nameFree is the refusal of a create whose name a listed resource already
+// has (takenName), before the question: USAGE with existing_id
+// (nameTakenResult), and true; "" and false when the name is free. A list
+// that cannot be read refuses the call too: the create could not tell a
+// resource it made from one that was there before (lostCreate, D28, D49).
 func nameFree(ctx context.Context, list func(context.Context) ([]map[string]any, error), kind, name, getHint string) (string, bool) {
 	items, err := list(ctx)
 	if err != nil {
@@ -195,6 +212,11 @@ func nameFree(ctx context.Context, list func(context.Context) ([]map[string]any,
 	return "", false
 }
 
+// nameTakenResult is the answer of a create tool whose name is in use: USAGE
+// (the call is wrong, nothing was sent to create anything) with the existing
+// id in existing_id, so a stack step knows the resource is not its own.
+// The name and the status are the cloud's words in evo's text: quoted
+// («Риск», conclusion 232).
 func nameTakenResult(kind, name, id, status, getHint string) (string, bool) {
 	status = strings.TrimSpace(status)
 	var msg string
@@ -220,6 +242,10 @@ func noID(what string) error {
 		i18n.Tf("the API answered no %s id", "в ответе API нет идентификатора (тип «%s»)", what), "")
 }
 
+// noReceipt gives err, when it is a 2xx with no receipt (receipt.ErrUnusable:
+// the outcome is unknown), the hint of the read to make before any repeat;
+// any other err as it is. One point for the creates whose answer names
+// what they made (Астра, the full audit of 14.11, findings 06 and 07).
 func noReceipt(err error, read string) error {
 	var ce *clierrors.CLIError
 	if !stderrors.Is(err, receipt.ErrUnusable) || !stderrors.As(err, &ce) {
@@ -235,6 +261,28 @@ func strictCreateReconcile(tool string) bool {
 	return tool == "backup_create"
 }
 
+// lostCreate answers a create that sent its request but got no usable
+// answer — an error after the request went out, or a success without an
+// operation id; createErr says which. The service may have made the
+// resource, and then it is billed: list reads the resources again, and one
+// with the name (free before the create, takenName) is answered as made,
+// by its id under the field Decl.Created declares for tool (fault matrix,
+// process audit 1.2.1). When the list cannot be read either, the error
+// says the resource may exist and where to look, the list tool Decl.Created
+// declares; and so does it when the list does not show it (yet): the
+// answer names the read, it does not invite a repeat («Риск», conclusion
+// 179, У6).
+//
+// A refusal the API gave on purpose is not a lost answer: a 4xx (the path
+// is taken, 409; the body is wrong, 400; no right, 403; too fast, 429)
+// means the request was read and declined, and nothing was made. It is
+// answered as the error it is, with the reason of its status (errReason):
+// secret_create on a path that existed found the secret by its path and
+// answered "creating … exists and is billed", isError false (Grok live run
+// on 1.3.0, G130-15; D42). Only an answer that did not come back — no
+// status at all (the connection, a deadline, a cut body) or a 5xx a gateway
+// may have given for a backend that applied the request — and a success
+// without an id are reconciled by name.
 func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]map[string]any, error), kind, name string, created map[string]any, getHint string, createErr error) (string, bool) {
 	c := decls[tool].Created
 	idField, listTool := c.lostField(), c.list
@@ -328,6 +376,8 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 			}
 		}
 	}
+	// The state is the list's word, the service's: marked as goingOn marks
+	// it (Астра, #1952).
 	cloudText(out, "resource_status")
 	// Some recovered resources use a plain id rather than a typed ID.
 	// Mark that field only when it came from the cloud list.
@@ -455,6 +505,11 @@ func lostCreateNextStep(tool, id, name, getHint string, c created) (string, map[
 	return c.list, args, false
 }
 
+// needSpecResult is the answer of pg_create, kafka_create and redis_create
+// when no specification matches the call: an error (USAGE) with the menu to
+// choose from. It was status need_specification with rc 0, even with --yes:
+// a create that created nothing read as success (release audit, L-30).
+// fields carries the menu and what was resolved (version, zone).
 func needSpecResult(specsTool, specID string, cpu, ram int, fields map[string]any) (string, bool) {
 	msg := i18n.T("a specification is needed: pass specification_id, or cpu+ram matching one of available_specifications",
 		"нужна конфигурация: укажите specification_id или cpu+ram одной из available_specifications")

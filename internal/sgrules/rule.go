@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package sgrules
@@ -8,8 +9,14 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+// A rule a caller names whole (sg_rule_create) is compared with the rules
+// of its group exactly: Coverage is the rule of «a port is open» (D52),
+// and it calls a wider rule «open already» — right for a port, wrong for a
+// rule a person asked for by its fields
+// (docs/internal/briefs/sg-rules.md §3.3).
 
 // Ports reads the ports of a rule as a caller gives them — one port
 // («443») or a range («8000:8100») — and returns them as the API takes
@@ -49,6 +56,9 @@ func Prefix(cidr string) (prefix, etherType string, ok bool) {
 	return p.String(), "IPv6", true
 }
 
+// samePrefix reports whether the prefix a rule answers is the prefix
+// asked. A rule that names no prefix is not «anywhere» here: what the
+// platform answers for a rule from anywhere is not verified (probe Г-11).
 func samePrefix(have, want string) (same, holds bool) {
 	h, _, hok := Prefix(have)
 	w, _, wok := Prefix(want)

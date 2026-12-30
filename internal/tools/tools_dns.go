@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -13,13 +14,13 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/cloud-ru/evo-cmcp/internal/dns"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/dns"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // dnsClient builds an authenticated Evolution DNS client (standalone → newEngine token).
@@ -56,6 +57,11 @@ func dnsDelegationWarning(vis string) string {
 		"публичная зона обслуживает запросы только после делегирования домена")
 }
 
+// dnsZoneVisibility is the visibility of zone zoneID: type when given,
+// otherwise the list (public, then private) that holds the zone, as
+// dns_zones reads them. Without type the tools went to the public API,
+// and a private zone answered 403 there (live run 18.10: dns_zone_delete
+// left the zone). A zone in neither list is NOT_FOUND.
 func dnsZoneVisibility(ctx context.Context, cli *dns.Client, args map[string]any, zoneID string) (string, error) {
 	vis, _, err := dnsZoneLookup(ctx, cli, args, zoneID)
 	return vis, err
@@ -81,11 +87,19 @@ func dnsZoneLookup(ctx context.Context, cli *dns.Client, args map[string]any, zo
 		i18n.T("See dns_zones for the zone ids.", "ID зон — в выводе dns_zones."))
 }
 
+// dnsRecordGone reports the DNS API's answer to a record id it has no
+// record for: 404, and the 400 «precondition» the live API gives on an id
+// of the right form on GET and DELETE alike (register NET-15; G130-07,
+// G13-31, D40). The id is a UUID by the schema (D36) and a request by id
+// carries no body, so the 400 is not the call's.
 func dnsRecordGone(err error) bool {
 	var ae *dns.APIError
 	return errors.As(err, &ae) && (ae.Status == http.StatusNotFound || ae.Status == http.StatusBadRequest)
 }
 
+// dnsRecordNotFound is the refusal of a record the API answered it has no
+// record for (dnsRecordGone), in the terms of evo: NOT_FOUND, which the
+// delete reads as already_deleted (D26).
 func dnsRecordNotFound(ctx context.Context, vis, recordID string) error {
 	return clierrors.New(clierrors.CodeNotFound,
 		i18n.Tf("DNS record %s is not in the %s API", "DNS-записи %s нет в API %s зон", recordID, vis),
@@ -114,6 +128,11 @@ func dnsGetRecord(ctx context.Context, cli *dns.Client, vis, recordID string) (m
 	return m, err
 }
 
+// dnsDeleteRecord deletes record recordID in the API of vis. A DELETE the
+// API answers with «no such record» (dnsRecordGone) is checked by a read:
+// the record gone — NOT_FOUND, the delete is done (already_deleted, D26);
+// the record still there — the DELETE's error as it is: «deleted» means
+// the record is not there (CLAUDE.md §6, axis 3).
 func dnsDeleteRecord(ctx context.Context, cli *dns.Client, vis, recordID string) (*dns.Operation, error) {
 	op, err := cli.DeleteRecord(ctx, vis, recordID)
 	if !dnsRecordGone(err) {
@@ -173,6 +192,9 @@ func (s *Registry) handleDnsZones(ctx context.Context, args map[string]any) (str
 				"id": z["id"], "name": firstNonNil(z["name"], z["domain"]),
 				"domain": z["domain"], "visibility": vis,
 				"valid": z["valid"], "delegated": z["delegated"],
+				// the zone's lifecycle state (dns/openapi.yaml: state; a public
+				// zone also has confirmState): without it a zone being deleted
+				// looked alive (live run 18.10: "Удаляется" in the console)
 				"state": z["state"], "confirm_state": z["confirmState"],
 			}
 			if vpcs, ok := z["linkedVpcIds"]; ok && vpcs != nil {
@@ -259,10 +281,15 @@ func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (
 	if name == "" {
 		name = domain
 	}
+	// A name taken before the call is refused before the question (D49),
+	// so a lost answer's zone found by the name is the call's own.
 	list := func(ctx context.Context) ([]map[string]any, error) { return namedResources(cli.ListZones(ctx, vis)) }
 	if ans, refused := nameFree(ctx, list, i18n.T("DNS zone", "зона DNS"), name, "dns_zones"); refused {
 		return answered(ans, true), nil
 	}
+	// A private zone resolves only in the VPCs linked to it (release plan
+	// 1.6, #597 п. 15; axis 4): evo links the VPC of vpc_id, else the
+	// project's default one, and names it before the question.
 	will := map[string]any{"name": stringArg(args, "name"), "visibility": vis}
 	var vpcID string
 	switch {
@@ -289,7 +316,7 @@ func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (
 	if vpcID != "" {
 		provenVPCs = []string{vpcID}
 	}
-	return &Plan{provenVisibility: vis, provenVPCIDs: provenVPCs, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), provenVisibility: vis, provenVPCIDs: provenVPCs, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{"project_id": cli.ProjectID(), "name": name, "domain": domain}
 		if vpcID != "" {
 			body["linkedVpcIds"] = []string{vpcID}
@@ -327,11 +354,20 @@ func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (
 		if op.ResourceID != "" {
 			out["zone_id"] = op.ResourceID
 		}
+		// The machine's next step is the read of the operation (§6, axis
+		// 2), as the deletes of DNS name it (#2025): a repeat of this call
+		// reads it and sends no second create (D113).
 		nextStep(out, "dns_operation", map[string]any{"operation_id": op.ID})
 		return toJSON(out), false
 	}}, nil
 }
 
+// dnsServerIn refuses a private zone's VPC without a DNS server of
+// Evolution DNS: the zone is linked to a VPC through one — «предварительно
+// создайте в этой сети хотя бы один DNS-сервер» (Evolution DNS, «Приватные
+// зоны») — and the platform fails the create of a zone linked to a VPC
+// without one (cloud-e2e run 150: code 13, no zone). evo does not create
+// DNS servers: the hint names the console.
 func dnsServerIn(ctx context.Context, cli *dns.Client, vpcID, vpcName string) error {
 	servers, err := cli.ListServers(ctx)
 	if err != nil {
@@ -349,6 +385,23 @@ func dnsServerIn(ctx context.Context, cli *dns.Client, vpcID, vpcName string) er
 			"Создайте DNS-сервер в этой VPC в личном кабинете (Evolution DNS → DNS-серверы) или передайте vpc_id VPC, где он есть."))
 }
 
+// NET-13: creating is deletable. A delete already in progress takes
+// precedence over links still present on the private zone card.
+func (s *Registry) dnsDeleteState(tool, read, vis, id string, card map[string]any) *Plan {
+	for _, field := range []string{"state", "status"} {
+		status := stringArg(card, field)
+		if statusGone(status) {
+			return answered(s.alreadyDeletedStatus(tool, "", id, status))
+		}
+		if engine.DeletingState(status) {
+			out := alreadyDeletingFields(id, map[string]any{"id": id, "name": stringArg(card, "name"), "status": status})
+			nextStep(out, read, map[string]any{decls[tool].Delete.arg: id, "type": vis})
+			return answered(toJSON(out), false)
+		}
+	}
+	return nil
+}
+
 func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "id")
 	if id == "" {
@@ -362,10 +415,26 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return answered(s.deleteFailed("dns_zone_delete", id, err)), nil
 	}
+	check := func(zone map[string]any) *Plan {
+		if s.projectBound && (!projectscope.SameExactID(stringArg(zone, "id"), id) || !deleteProjectMatches(ctx, zone, cli.ProjectID())) {
+			return answered(errResult(notInProject(kindDNSZone, id)), true)
+		}
+		return s.dnsDeleteState("dns_zone_delete", "dns_zone_get", vis, id, zone)
+	}
+	if zone != nil {
+		if early := check(zone); early != nil {
+			return early, nil
+		}
+	}
+	// With type the zone was not looked up: a zone that is not there
+	// is already deleted (D26). A private zone is read for its links.
 	if stringArg(args, "type") != "" || vis == "private" {
 		zone, err = cli.GetZone(ctx, vis, id)
 		if err != nil {
 			return answered(s.deleteFailed("dns_zone_delete", id, err)), nil
+		}
+		if early := check(zone); early != nil {
+			return early, nil
 		}
 		if err := s.dnsZoneLinked(ctx, zone); err != nil {
 			return nil, err
@@ -388,6 +457,8 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 		}}, nil
 }
 
+// dnsZoneDeleted is the answer of the delete of zone id whose operation is
+// op (D66, D74): deleteOutcome, with the zone's links named after a refusal.
 func dnsZoneDeleted(ctx context.Context, args map[string]any, cli *dns.Client, vis, id string, op *dns.Operation) (string, bool) {
 	w := opWatch("dns_zone_delete", id, map[string]any{"id": id, "visibility": vis}, op.ID, "dns_operation", cli.GetOperation)
 	if w.next == "dns_zone_get" {
@@ -402,6 +473,10 @@ func dnsZoneDeleted(ctx context.Context, args map[string]any, cli *dns.Client, v
 	return deleteOutcome(ctx, args, w)
 }
 
+// dnsZoneLinked refuses the delete of a private zone linked to VPCs (D66):
+// Cloud.ru does not delete a zone with links — the console asks to remove
+// them first — yet its API takes the DELETE and the zone stays (cloud-e2e
+// run 151). The refusal names the VPCs so the caller can unlink each one.
 func (s *Registry) dnsZoneLinked(ctx context.Context, zone map[string]any) error {
 	raw, _ := zone["linkedVpcIds"].([]any)
 	if len(raw) == 0 {
@@ -597,6 +672,11 @@ func (s *Registry) handleDnsOperation(ctx context.Context, args map[string]any) 
 
 // --- Records ---
 
+// recordValues collects values from a `values` array and/or a single `value`.
+// recordValueArgs checks the values of dns_record_create before the
+// preview: value or values, not both (the description offers one or the
+// other; both were merged without a word), and no value of only spaces —
+// " " went to the API as the record's value (release audit, REL-11).
 func recordValueArgs(args map[string]any) error {
 	if err := blankArgs(args, "value"); err != nil {
 		return err
@@ -681,6 +761,10 @@ func (s *Registry) handleDnsRecordGet(ctx context.Context, args map[string]any) 
 	return toJSON(m), false
 }
 
+// dnsRecordTypes are the record types dns_record_create takes, in the
+// spelling the API takes: lower case (swagger: "a, aaaa, srv, cname, mx, ns,
+// spf, txt, caa"). record_type=A was a 400 "invalid argument" (release
+// audit, L-16); the schema's enum matches any case and passes it on lower.
 var dnsRecordTypes = []string{"a", "aaaa", "cname", "mx", "ns", "spf", "txt", "caa", "srv"}
 
 // A zone's domain establishes whether a dotted owner belongs to this zone.
@@ -896,6 +980,10 @@ func (r *Registry) listedDNSRecord(ctx context.Context, zoneID, key string) (map
 	return uniqueLiveName(rows, key)
 }
 
+// planDnsRecordCreate plans dns_record_create (D35): the zone and its
+// records are read before the question — a zone that is not there is
+// NOT_FOUND and a record of the same name and type is the taken name, both
+// before consent, not after it (W6, G13-3).
 func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	zoneID, name, rtype, vals, err := dnsCreateRecordArgs(args)
 	if err != nil {
@@ -992,18 +1080,25 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 	if err != nil {
 		return answered(s.deleteFailed("dns_record_delete", id, err)), nil
 	}
+	// With type the record was not looked up: one that is not there is
+	// already deleted (D26).
 	if stringArg(args, "type") != "" {
 		rec, err = dnsGetRecord(ctx, cli, vis, id)
 		if err != nil {
 			return answered(s.deleteFailed("dns_record_delete", id, err)), nil
 		}
 	}
-	for _, field := range []string{"status", "state"} {
-		if status := stringArg(rec, field); strings.EqualFold(strings.TrimSpace(status), "deleting") {
-			out := alreadyDeletingFields(id, map[string]any{"id": id, "name": stringArg(rec, "name"), "status": status})
-			nextStep(out, "dns_record_get", map[string]any{"record_id": id, "type": vis})
-			return answered(toJSON(out), false), nil
+	if s.projectBound {
+		// Record cards normally identify the project only through the zone.
+		target, _ := targetOfCall(ctx, "dns_record_delete")
+		zone := firstNonEmptyStr(stringArg(rec, vis+"ZoneId"), stringArg(rec, vis+"_zone_id"))
+		if !projectscope.SameExactID(stringArg(rec, "id"), id) || !projectscope.SameExactID(zone, target.dnsZone) ||
+			(projectField(rec) != "" && !deleteProjectMatches(ctx, rec, cli.ProjectID())) {
+			return nil, notInProject(kindDNSRecord, id)
 		}
+	}
+	if early := s.dnsDeleteState("dns_record_delete", "dns_record_get", vis, id, rec); early != nil {
+		return early, nil
 	}
 	preview := map[string]any{"message": i18n.Tf("dns_record_delete deletes %s record %s (async).",
 		"dns_record_delete удаляет запись (%s) %s (асинхронно).", vis, id)}

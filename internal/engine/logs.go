@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -8,17 +9,17 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/deploy"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/deploy"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // LogsOptions holds parameters for the logs command.
 type LogsOptions struct {
-	Service string // specific service name (empty = all)
-	Tail    int    // number of lines (0 = all)
-	Follow  bool   // live tail
-	Until   time.Time
+	Service string    // specific service name (empty = all)
+	Tail    int       // number of lines (0 = all)
+	Follow  bool      // live tail
+	Until   time.Time // D69 call budget deadline for MCP (zero = unbounded)
 }
 
 // Logs retrieves container logs from the deployed VM.
@@ -32,6 +33,7 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) (err error) {
 	}()
 	e.until = opts.Until
 	defer func() { e.until = time.Time{} }()
+	// --tail -5 printed the whole log, as 0 does (QA 20.10, QA-14).
 	if opts.Tail < 0 {
 		return clerrors.New(clerrors.CodeUsage,
 			i18n.T("tail must be 0 or more", "tail должен быть 0 или больше"),
@@ -49,6 +51,8 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) (err error) {
 			i18n.T("no active deployment", "активного развёртывания нет"),
 			deployFirst())
 	}
+	// A deployment deploy has not finished has no logs yet, and SSH may
+	// not take the key yet: said as such, not as a failure of SSH (D76).
 	if err := deployUnfinished(active); err != nil {
 		return err
 	}

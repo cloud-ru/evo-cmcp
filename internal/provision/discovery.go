@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -16,11 +17,11 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // listPageSize is the documented maximum of limit on compute lists
@@ -44,6 +45,9 @@ func listRaw(a *CloudRuAdapter, ctx context.Context, path, projectID string, sha
 	return out, nil
 }
 
+// listProjectScoped lists a compute collection of the project. The API
+// requires project_id there: without one nothing is sent, and the caller
+// gets CONFIG_INVALID instead of the API's 422 (release audit, R-06).
 func listProjectScoped[T any](a *CloudRuAdapter, ctx context.Context, path, projectID string) ([]*T, error) {
 	shape := listCompatible
 	if completeListRequested(ctx) {
@@ -97,6 +101,10 @@ func NarrowOf(ctx context.Context, path string) map[string]string {
 	return m[path]
 }
 
+// projectNotVisible is a 404 on a list of a project: Cloud.ru answers so
+// for a project the key does not see, and «resource not found: GET
+// /api/v1/vms» read as if the VMs were gone. The refusal names the
+// project; its code stays (release plan 1.8, L3; «Риск», conclusion 43, (3)).
 func projectNotVisible(err error, projectID string) error {
 	var ce *clierrors.CLIError
 	if !errors.As(err, &ce) || (ce.Code != clierrors.CodeVMNotFound && ce.Code != clierrors.CodeNotFound) {
@@ -108,6 +116,13 @@ func projectNotVisible(err error, projectID string) error {
 			"Проверьте проект и ключ: evo whoami называет ключ, evo project list — видимые ему проекты."), err)
 }
 
+// listAll walks a compute list by offset with limit=100 until total
+// (sending limit=200, as before, is over the documented maximum and left
+// projects with more than a page of subnets, floating IPs or images with a
+// partial list — docs/internal/api-contract.md §4.5, §4.7). It decodes the
+// documented {items,total} envelope; a bare JSON array is taken as the
+// whole list. paged=false sends neither limit nor offset (disk-types has
+// no such parameters).
 func listAll[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.Values, paged bool) ([]*T, error) {
 	items, err := listPages[T](a, ctx, path, q, paged, listCompatible)
 	if errors.Is(err, errMissingListPage) {
@@ -363,6 +378,8 @@ func listSnapshot[T any](a *CloudRuAdapter, ctx context.Context, path string, q 
 		}
 		return nil, incompleteListError{err: clierrors.New(clierrors.CodeAPIError, i18n.Tf("failed to decode list response for %s", "не удалось разобрать список %s", path), hintUnexpectedFormatVerbose())}
 	}
+	// Past listMaxPages the list is cut short: an error, as pager.All
+	// gives, not a partial list without a word (QA-9).
 	return nil, pager.Named(path, pager.TooManyPages(listMaxPages))
 }
 
@@ -525,6 +542,20 @@ func readListPage(resp *http.Response, path string) ([]byte, error) {
 	return body, nil
 }
 
+// offsetPageEnd decides after a page of an offset walk whether the list is
+// read: items is the size of the page, fresh how many of them were not read
+// before, read how many the list has now, offset the next offset, total the
+// answer's total (0: not given). A list read only in part is an error, not
+// a shorter list: evo deletes what is left over and counts from it
+// (break r4, R4-2…R4-5).
+//
+// With a total: a page of items already read is an error (the server
+// ignores the offset, QA-9: 300 items, 100 distinct) — checked before the
+// offset reaches the total, or such a server with total=2*pageSize would
+// give half the list as the whole one (REL-2); offset at the total ends
+// the list; an empty page before it is an error. Without one: an empty
+// page or a page shorter than pageSize ends it, a page of items already
+// read is an error.
 func offsetPageEnd(items, fresh, read, offset, total, pageSize int) (bool, error) {
 	if total > 0 {
 		switch {

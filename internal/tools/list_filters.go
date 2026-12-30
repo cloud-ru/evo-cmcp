@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -9,14 +10,30 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+// Filters of the lists (release plan 1.8.2, briefs/list-filters.md): a list
+// declares its filters here, and one wrapper (filtered) serves them all —
+// the schema MCP sends, the flags of the command, the help and the docs
+// come from the same declaration. The rule of the selection is evo's: a
+// filter is named as the field of the item it reads («what you see is what
+// you filter by»), several filters are «and», and evo checks every item by
+// that rule itself — the handler reads the whole list, and what the cloud
+// narrowed on the way (none yet: a parameter of the API goes in after its
+// probe) is only ever a speed-up.
+//
+// Filters are for reads. A path that writes, or decides before a write —
+// the free name of a create, «already deleted» (D26), a cleanup, destroy,
+// a stack, an interrupted call — reads the whole list: a filter cannot
+// hide a resource from it.
 
 // filterKind is how a filter compares its value with the item.
 type filterKind int
@@ -73,7 +90,12 @@ type listFilter struct {
 	knownBool bool
 	// en and ru describe the argument, in one line: the schema and the
 	// flag of the command.
-	en, ru                string
+	en, ru string
+	// cloudPath and cloudParam: the list of the API (its path) takes the
+	// value — the id of a reference, the value of a closed list — as this
+	// query parameter and answers what evo's rule answers, or more. Only a
+	// parameter the probe found so in two runs (api-probe, release plan
+	// 1.8.2); evo checks the items by its rule all the same.
 	cloudPath, cloudParam string
 }
 
@@ -88,12 +110,38 @@ type listSpec struct {
 	// rows is the key of the items in the answer.
 	rows    string
 	filters []listFilter
-	own     []string
+	// own are the filters the handler applies itself, as it did before
+	// 1.8.2 (their names and the answer stay); they are declared in the
+	// schema of the tool. An argument that adds to the answer (rules of
+	// list_security_groups, all of image_list) is no filter, nor is the
+	// resource a list is read in (the cluster of k8s_nodepools, the zone
+	// of dns_records, FB182-1): it does not narrow the list it names.
+	own []string
 	// noIDs is why a list with filters takes no «ids»: its item carries
 	// no id (withSets).
 	noIDs string
 	// none is why a list takes no filter.
 	none string
+}
+
+// A module lists a page at a time. Its optional selectors are applied by
+// the adapter. Page controls and required parent IDs do not filter a list.
+func declareEmbeddedList(t Tool) {
+	if t.Decl.Op.Kind != "list" {
+		return
+	}
+	s := listSpec{rows: "module_answer.items"}
+	required, _ := t.InputSchema["required"].([]string)
+	for arg := range t.InputSchema["properties"].(map[string]any) {
+		if arg != "limit" && arg != "page_token" && arg != "project_id" && !slices.Contains(required, arg) {
+			s.own = append(s.own, arg)
+		}
+	}
+	sort.Strings(s.own)
+	if len(s.own) == 0 {
+		s.none = "the module exposes no optional selector"
+	}
+	listSpecs[t.Name] = s
 }
 
 func textFilter(arg, en, ru string, fields ...string) listFilter {
@@ -107,6 +155,7 @@ func nameFilter() listFilter {
 func enumFilter(arg string, values ...string) listFilter {
 	en, ru := "Only in this state.", "Только в этом состоянии"
 	if arg == "type" || strings.HasSuffix(arg, "_type") {
+		// Not a state: resource_type of backup_list (FB19I-24 (г)).
 		en, ru = "Only of this type.", "Только этого типа"
 	}
 	return listFilter{arg: arg, kind: filterEnum, values: values, en: en, ru: ru}
@@ -139,6 +188,10 @@ func (f listFilter) anyOf() listFilter {
 		en: "Only these states: values of " + f.arg + ".", ru: "Только в одном из этих состояний: значения — как у " + f.arg}
 }
 
+// withSets gives every list that has filters its filters by several
+// values (release plan 1.9, Вп-10), in one place: «ids» where the item
+// carries an id (noIDs says why not), and the plural of each filter by
+// the state. A new list gets them by being declared.
 func withSets(specs map[string]listSpec) map[string]listSpec {
 	for name, s := range specs {
 		if len(s.filters) == 0 {
@@ -163,9 +216,12 @@ func boolFilter(arg, en, ru string, fields ...string) listFilter {
 	return listFilter{arg: arg, kind: filterBool, fields: fields, en: en, ru: ru}
 }
 
+// The states of the published specifications of Cloud.ru (the enum of the
+// item of each list; scripts/api-contract.json names them at the request,
+// and job contract compares them with the specification).
 var (
-	vmStates         = []string{"running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating"}
-	diskStates       = []string{"available", "in_use", "reserved", "error", "error_creating", "error_deleting", "creating", "updating", "deleting", "attaching", "detaching"}
+	vmStates         = provision.KnownVMStates
+	diskStates       = []string{"available", "in_use", "reserved", "error", "error_creating", "error_deleting", "creating", "updating", "deleting", "attaching", "detaching", "reimaging", "backing_up", "image_creating"}
 	fipStates        = []string{"available", "in_use", "error", "error_creating", "error_deleting", "creating", "deleting", "updating", "attaching", "detaching"}
 	networkStates    = []string{"created", "error", "error_creating", "error_deleting", "creating", "deleting", "updating"}
 	k8sStatuses      = []string{"OBJECT_STATUS_PENDING", "OBJECT_STATUS_PROVISIONING", "OBJECT_STATUS_RUNNING", "OBJECT_STATUS_RESUMING", "OBJECT_STATUS_DELETING", "OBJECT_STATUS_ERROR", "OBJECT_STATUS_SCALING_UP", "OBJECT_STATUS_SCALING_DOWN", "OBJECT_STATUS_STOPPING", "OBJECT_STATUS_STOPPED", "OBJECT_STATUS_SUSPENDING", "OBJECT_STATUS_SUSPENDED", "OBJECT_STATUS_UPGRADING", "OBJECT_STATUS_EDITING", "OBJECT_STATUS_ADDING", "OBJECT_STATUS_DELETED"}
@@ -195,7 +251,7 @@ var listSpecs = withSets(map[string]listSpec{
 	}},
 	"disk_list": {rows: "disks", filters: []listFilter{
 		zoneFilter().inCloud("/api/v1/disks", "availability_zone_id"), enumFilter("state", diskStates...), nameFilter(),
-		boolFilter("attached", "true: only attached to a VM; false: only free.", "true — только подключённые к ВМ, false — только свободные", "attached_to"),
+		{arg: "attached", kind: filterBool, knownBool: true, en: "true: attached to a VM or Bare Metal server. false: free. Both exclude unknown attachments.", ru: "true — подключённые к ВМ или серверу Bare Metal, false — свободные. Оба значения исключают диски с неизвестными подключениями"},
 		{arg: "type", kind: filterRef, ref: "list_disk_types", fields: []string{"disk_type"}, en: "Only of this disk type: name.", ru: "Только этого типа диска: имя"},
 		boolFilter("bootable", "true: only bootable; false: only the others.", "true — только загрузочные, false — только остальные"),
 	}},
@@ -318,6 +374,10 @@ func (f listFilter) itemFields() []string {
 	return []string{f.arg}
 }
 
+// prop is the property of f in the schema of its tool. A string filter
+// takes no empty value (minLength, D36): an empty string, or one of
+// spaces, is USAGE before the request on both surfaces — not «no filter»
+// and the whole list (FB182-3).
 func (f listFilter) prop() map[string]any {
 	var p map[string]any
 	if f.many {
@@ -660,7 +720,8 @@ func (r *Registry) filtered(s listSpec, next Handler) Handler {
 				applied[a] = args[a]
 			}
 		}
-		m[s.rows] = kept
+		container, field := listContainer(m, s.rows)
+		container[field] = kept
 		m["filters"] = applied
 		m["count"] = len(kept)
 		m["filtered_by"] = by
@@ -717,6 +778,10 @@ func (r *Registry) readCards(ctx context.Context, s listSpec, rows []any, conds 
 	if err != nil {
 		return err
 	}
+	// The reads end where an MCP call's budget leaves time to answer (D69):
+	// cards read one by one may take longer than the client waits (cloud-e2e
+	// 216: 50 cards ≈ 65 s), and a refusal that names how many were read
+	// reaches the agent where a call cut by the client does not.
 	ctx, cancel := callCtx(ctx)
 	defer cancel()
 	for read, row := range rows {
@@ -740,15 +805,33 @@ func (r *Registry) readCards(ctx context.Context, s listSpec, rows []any, conds 
 	return nil
 }
 
+// cardError is the failure to read a card under a filter, with what the
+// bare error of the read does not say («Риск», conclusion 149): which
+// filter read it, of which item, how many cards were read of how many, and
+// that nothing was selected. The reason stays the read's, but for a call
+// out of its own time: USAGE, as for a list too long to read. The hint is
+// the read's too, but for two failures whose cause is the selection
+// itself: an item gone between the list and its card — the same call again
+// reads the list anew; and a call out of its time — the same call runs out
+// the same way, so the hint says to narrow, not to retry later.
 func cardError(ctx context.Context, filter, id string, read, of int, narrow []string, err error) error {
 	reason, msg, hint := errReason(err, nil)
 	switch {
 	case stderrors.Is(ctx.Err(), context.DeadlineExceeded):
+		// The call's own time (D69), not the cloud's answer: the cloud
+		// answered every card read so far, and the selection is too wide
+		// for one call, as a list over cardReads is — USAGE, whose way out
+		// is the arguments. API_UNREACHABLE would read as «Cloud.ru is
+		// down» and send the agent to retry («Риск», conclusion 225).
 		reason = clierrors.CodeUsage
 		msg = i18n.T("the call ran out of its time", "вызову не хватило времени")
 		hint = i18n.Tf("The same call again will run out the same way: narrow the list with: %s.",
 			"Тот же вызов ещё раз закончится так же: сузьте список: %s.", strings.Join(narrow, ", "))
 	case stderrors.Is(err, context.DeadlineExceeded):
+		// One read out of its own time while the call has time left: the
+		// network or the service was slow, and the reason stays the read's
+		// — so do the words: not «the call ran out» («Риск», conclusion
+		// 231).
 		msg = i18n.T("the read of the card ran out of its time", "чтение карточки не уложилось в своё время")
 		hint = i18n.Tf("Send the same call again; if the reads keep running out, narrow the list with: %s.",
 			"Повторите тот же вызов; если чтения снова не уложатся, сузьте список: %s.", strings.Join(narrow, ", "))
@@ -794,6 +877,16 @@ func (s listSpec) args() []string {
 	return append(out, s.own...)
 }
 
+// A module keeps its items inside the untrusted answer. Keep the
+// envelope intact when counting rows or attaching a selection hint.
+func listContainer(m map[string]any, key string) (map[string]any, string) {
+	if outer, inner, ok := strings.Cut(key, "."); ok {
+		container, _ := m[outer].(map[string]any)
+		return container, inner
+	}
+	return m, key
+}
+
 // listRows is the answer of a list tool and its items.
 func listRows(text, key string) (map[string]any, []any, error) {
 	var m map[string]any
@@ -802,7 +895,8 @@ func listRows(text, key string) (map[string]any, []any, error) {
 	if err := dec.Decode(&m); err != nil {
 		return nil, nil, fmt.Errorf(i18n.T("read the list to select from: %w", "чтение списка для отбора: %w"), err)
 	}
-	rows, ok := m[key].([]any)
+	container, field := listContainer(m, key)
+	rows, ok := container[field].([]any)
 	if !ok {
 		return nil, nil, fmt.Errorf(i18n.T("the list to select from has no %q", "в списке для отбора нет %q"), key)
 	}
@@ -815,7 +909,8 @@ func noList(text, key string) bool {
 	if json.Unmarshal([]byte(text), &m) != nil {
 		return false
 	}
-	v, has := m[key]
+	container, field := listContainer(m, key)
+	v, has := container[field]
 	return has && v == nil
 }
 

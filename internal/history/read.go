@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package history
@@ -14,9 +15,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/jsoncheck"
 )
 
 // fileForm is the name of a file of a day: anything else in the directory
@@ -26,6 +27,9 @@ var fileForm = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}\.jsonl$`)
 // intentForm is the form of the id of a record of an intent.
 var intentForm = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
+// maxText is the longest text a field of a line carries: the writer cuts
+// a longer one (Append), so what evo writes evo reads — an S3 key is up
+// to 1024 bytes («Риск», conclusion 311, У1).
 const maxText = 2048
 
 // maxLine is the longest line read: every field at maxText still fits.
@@ -33,6 +37,11 @@ const maxText = 2048
 // after it are read.
 const maxLine = 64 << 10
 
+// Journal is what a read of the journal found: the lines in their order,
+// and how many were not read — of another form, a reason or a tool a
+// reader does not know, broken. A line not read does not fail the read:
+// the file is the user's, and a line in it is untrusted input (the ТЗ of
+// the journal, §0, 6, У5).
 type Journal struct {
 	Lines   []Line
 	Skipped int
@@ -121,10 +130,29 @@ func readSelected(dir string, check Check, project func(string) bool, aborted fu
 	return j, nil
 }
 
+// readOrder is the order a reader and the pruning read the files of a
+// journal in: the days, oldest first, then LiveName, then StrayName. A line
+// is taken once, where it is first met and may be taken (taken, liveOfRaw):
+// a copy where it may not — another day's in the file of a day — shadows
+// none. A copy LiveName
+// holds after a pruning killed before it removed the file of its day is met
+// in that file first — lines of one second keep the order they were written
+// in, whatever file holds them («Риск», conclusion 324 revised). LiveName
+// holds lines of retired days only, older than every file kept.
 func readOrder(days []string) []string {
 	return append(append([]string(nil), days...), LiveName, StrayName)
 }
 
+// ofFile says whether the line l may stand in the file name of a journal
+// whose files are retired through the day retired (RetiredThrough): a line
+// of the file of a day is of that day — Append writes a line to the file of
+// the day of its time — and a line of another day there is not evo's
+// («Риск», conclusion 324, 324-3: a line of another day reordered what is
+// live; Астра, #2346, #2347). LiveName holds the lines of the days retired
+// — a pruning marks the day before it writes them — and a line of a day
+// after is not evo's there either: it would close a line of a file kept.
+// StrayName holds the lines that stood where they may not: none stands
+// there.
 func ofFile(name, retired string, l Line) bool {
 	switch name {
 	case LiveName:
@@ -185,56 +213,22 @@ func (j *Journal) readLines(data []byte, check Check, project func(string) bool,
 	return nil
 }
 
+// parse is the line raw as a reader takes it, and whether it is one of
+// evo's form: not longer than a reader takes, valid UTF-8 — evo writes it
+// by the JSON encoder, which never writes another; decoded, a byte that is
+// not would become U+FFFD, and two resources of different ids one, a
+// broken line closing another's live one (Астра, #2260) — and wellFormed.
 func parse(raw []byte) (Line, bool) {
 	var l Line
-	if len(raw) > maxLine || !utf8.Valid(raw) || loneSurrogate(raw) || json.Unmarshal(raw, &l) != nil || !wellFormed(l) {
+	if len(raw) > maxLine || !jsoncheck.ValidUnicode(raw) || json.Unmarshal(raw, &l) != nil || !wellFormed(l) {
 		return Line{}, false
 	}
 	return l, true
 }
 
-func loneSurrogate(raw []byte) bool {
-	surrogate := func(i int) (rune, bool) {
-		if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
-			return 0, false
-		}
-		var r rune
-		for _, c := range raw[i+2 : i+6] {
-			switch {
-			case c >= '0' && c <= '9':
-				r = r<<4 | rune(c-'0')
-			case c >= 'a' && c <= 'f':
-				r = r<<4 | rune(c-'a'+10)
-			case c >= 'A' && c <= 'F':
-				r = r<<4 | rune(c-'A'+10)
-			default:
-				return 0, false
-			}
-		}
-		return r, true
-	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '\\' {
-			continue
-		}
-		r, ok := surrogate(i)
-		switch {
-		case !ok:
-			i++ // \\, \", \n…: the next byte is the escape's own
-		case r >= 0xD800 && r <= 0xDBFF:
-			if low, ok := surrogate(i + 6); !ok || low < 0xDC00 || low > 0xDFFF {
-				return true
-			}
-			i += 11
-		case r >= 0xDC00 && r <= 0xDFFF:
-			return true
-		default:
-			i += 5
-		}
-	}
-	return false
-}
-
+// lines are the lines of data that are not blank, whatever their length:
+// a line too long for a reader is skipped by itself, not the rest of its
+// file with it («Риск», conclusion 311, У1).
 func lines(data []byte) [][]byte {
 	var out [][]byte
 	for _, raw := range bytes.Split(data, []byte{'\n'}) {
@@ -255,6 +249,10 @@ func wellFormed(l Line) bool {
 	if l.Format != Format || !Known(l.Outcome) || !intentForm.MatchString(l.IntentID) || l.Tool == "" {
 		return false
 	}
+	// evo's form of a time only — UTC, whole seconds, as Append writes it:
+	// the lines are ordered by its text, and a time with an offset or a
+	// fraction of a second would order them wrong — an earlier delete
+	// would close a later create (311-1; Астра, #2229).
 	if at, err := time.Parse(time.RFC3339, l.Time); err != nil || at.UTC().Format(time.RFC3339) != l.Time {
 		return false
 	}

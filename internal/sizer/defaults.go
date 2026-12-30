@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package sizer
@@ -6,7 +7,7 @@ package sizer
 import (
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/compose"
+	"github.com/shatim-ops/evo-cli/internal/compose"
 )
 
 // ImageDefaults maps well-known container images to estimated resource needs.

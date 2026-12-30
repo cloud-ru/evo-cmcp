@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,13 +11,16 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 )
 
+// sgRuleMadeTimeout bounds the wait for a new rule to become "created".
+// How long the platform keeps a rule in "creating" is not measured (probe
+// Г-11 of the 1.9 plan): the bound is the one the delete of a rule has.
 const sgRuleMadeTimeout = sgRuleGoneTimeout
 
 // resourceSGRule is a rule of a security group in a preview's
@@ -44,6 +48,12 @@ func sgRuleWanted(want provision.SGRule, sourceGroup *provision.SecurityGroup) m
 	return out
 }
 
+// sgRulePrice puts the price of a rule of a security group into the
+// preview of a call that creates one: no tariff evo has read says a rule
+// is free, so the class of the price and where the rates are, not «0 ₽»
+// (CLAUDE.md §6, axis 4). One point for every tool that sends the create
+// of a rule — sg_rule_create and open_ports (the interim delta audit of
+// 1.9, FB19I-17 (a)).
 func sgRulePrice(preview map[string]any) {
 	preview["price_classes"] = []engine.ResourcePrice{{Resource: resourceSGRule, Class: engine.PricePaidUnpriced,
 		Note: i18n.T("price unknown, the resource is billable: no line of the tariffs at tariff_url names a rule of a security group",
@@ -117,6 +127,15 @@ func sgRuleArgsValid(args map[string]any) error {
 	return err
 }
 
+// planSGRuleCreate plans sg_rule_create (gate.go;
+// docs/internal/briefs/sg-rules.md §3): one rule of a security group,
+// named whole by the caller — no default for the direction or the source.
+// The group, its rules and the interfaces under it are read before the
+// question. The same rule there already is already_exists with no
+// question and no write; a wider one is named (covered_by) and the
+// question asked. An ingress rule from the whole internet on a shared
+// group is refused without the person's word for it — the decision of
+// open_ports (D105, internetOnSharedGroup).
 func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	call, err := sgRuleArgs(args)
 	if err != nil {
@@ -143,6 +162,7 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
+	// The repeat (§3.3): the same rule, by its state.
 	var failed, going []string
 	var coveredBy []map[string]any
 	for _, r := range rules {

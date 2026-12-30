@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -12,11 +13,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// madeLimit bounds the wait of a create for its resource to be made
+// within the call; an MCP call's budget ends it sooner (D69).
 const madeLimit = 2 * time.Minute
 
 // made is a resource a create asked for that the platform makes after it
@@ -32,11 +35,32 @@ type made struct {
 	// what names the resource at the start of a sentence.
 	what, whatRU string
 	// read lists the resources the list tool shows.
-	read                             func(ctx context.Context) ([]map[string]any, error)
+	read func(ctx context.Context) ([]map[string]any, error)
+	// note is the answer's note of a resource made; pending its note while
+	// it may still be made — creating, waiting, cancelled — which does not
+	// say it is created (Астра #1921). A failed one has none. Empty: no
+	// note.
 	note, noteRU, pending, pendingRU string
-	unknown, unknownRU               string
+	// unknown is the note while evo does not know whether it is made — not
+	// in the last list read, or in a state of no list (Астра #1920); empty:
+	// pending.
+	unknown, unknownRU string
 }
 
+// madeAnswer is the answer of a create whose resource the platform makes
+// after it answers (CLAUDE.md §6, axis 2; Астра #1815: the answer said
+// created, its resource being made; release plan 1.9, «Честный ход
+// операций», (1)). One made already is created; else the call waits for it
+// within its limit, saying its state when it changes — made: created, with
+// the resource as read; one the platform failed to make (a state of
+// error): its refusal, with the id; still being made at the limit:
+// creating, with its state and the list of that id as the next step; in a
+// state of none of the closed lists (madeStates), or never listed: waiting,
+// with its state and the same next step («Риск · 1.9 (3)», conclusion 236,
+// У1); the call cancelled: INTERRUPTED (D69), with the id and the same
+// next step. The resource stays in res[m.field] as the platform answered
+// it, unless a later read names it. A state of the cloud in a text of evo
+// is quoted (quoteCloud; conclusion 236, У2).
 func madeAnswer(ctx context.Context, eng *engine.Engine, res map[string]any, m made) (string, bool) {
 	res["status"] = "created"
 	item, _ := res[m.field].(map[string]any)
@@ -45,6 +69,9 @@ func madeAnswer(ctx context.Context, eng *engine.Engine, res map[string]any, m m
 		madeNote(res, m, true)
 		return toJSON(res), false
 	}
+	// listed is whether the last read that answered listed the resource:
+	// one listed and then gone is not in the state it was in (Астра
+	// #1922).
 	listed := false
 	last, _, _, reads, err := waitState(ctx, eng, madeLimit,
 		func(ctx context.Context) (string, bool, error) {
@@ -85,6 +112,9 @@ func madeAnswer(ctx context.Context, eng *engine.Engine, res map[string]any, m m
 		madeNote(res, m, true)
 		return toJSON(res), false
 	case err == nil && listed && kind == stateFailed:
+		// No note: the refusal says the platform did not make it and asks
+		// the person about the delete; «not made yet» would promise it
+		// still may be («Риск», conclusion 246, У1).
 		delete(res, "note")
 		res["status"] = "failed"
 		res[m.field] = mergedItem(res[m.field], item)
@@ -97,12 +127,18 @@ func madeAnswer(ctx context.Context, eng *engine.Engine, res map[string]any, m m
 	if !listed || kind == stateOther {
 		res["status"] = "waiting"
 	}
+	// The state may be old: when evo last read the resource and how many
+	// reads failed after it (#2216; Астра #2317).
 	reads.put(res)
 	res[m.field+"_state"] = last
 	if listed {
+		// The state is the cloud's text; evo's own «unknown» is not
+		// (Астра #1964).
 		cloudText(res, m.field+"_state")
 		res[m.field] = mergedItem(res[m.field], item)
 	} else {
+		// No state of the create's answer stands for what evo does not
+		// know (Астра #1922).
 		res[m.field] = mergedItem(res[m.field], nil)
 	}
 	if (!listed || kind == stateOther) && m.unknown != "" {
@@ -112,6 +148,8 @@ func madeAnswer(ctx context.Context, eng *engine.Engine, res map[string]any, m m
 		"%s %s — %s: платформа ещё не завершила создание.", i18n.T(m.what, m.whatRU), quoteCloud(id), word)
 	switch {
 	case !listed:
+		// Not in the last list read: never listed yet, or listed and
+		// gone. Neither says it is being made (Астра #1920, #1922).
 		res["next"] = i18n.Tf("%s %s is not in the list evo read last: evo does not know its state.",
 			"%s %s нет в списке, который evo прочитал последним: evo не знает его состояния.", i18n.T(m.what, m.whatRU), quoteCloud(id))
 	case kind == stateOther:
@@ -150,6 +188,11 @@ const (
 	stateOther
 )
 
+// madeStates and makingStates are the closed lists of the states of a
+// resource made and being made, by the published specifications of the
+// network resources (created, creating, updating, deleting, error…;
+// list_filters.go, networkStates). A state of neither, nor of error, is
+// another: not made («Риск · 1.9 (3)», conclusion 236, У1).
 var (
 	madeStates   = []string{"created", "updating"}
 	makingStates = []string{"creating"}
@@ -179,6 +222,10 @@ func madeState(item map[string]any) string {
 	return st
 }
 
+// mergedItem is the resource as the create answered it with what a later
+// read of it says over it: a list item may carry fewer fields. The state
+// is the read's alone — a state or status of the create's answer the read
+// does not name would say the resource is still being made (Астра #1854).
 func mergedItem(was any, read map[string]any) map[string]any {
 	out := map[string]any{}
 	if m, ok := was.(map[string]any); ok {
@@ -190,6 +237,12 @@ func mergedItem(was any, read map[string]any) map[string]any {
 	return out
 }
 
+// madeShows names the list that shows the state of the resource id, and
+// whether a command carries the id. The command — in the text and as
+// next_tool with next_args — is copied as it is, so the id goes into it
+// only when it has the form of an id (isUUID); any other id is named in
+// the prose, quoted, and no command carries it, in the text or as the next
+// step («Риск», conclusion 327, У1 and У2; as vmLeftNote).
 func madeShows(m made, id string) (string, bool) {
 	if isUUID(id) {
 		return i18n.Tf("%s ids=[%s] shows its state.", "Состояние показывает %s ids=[%s].", m.list, id), true

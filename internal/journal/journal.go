@@ -1,6 +1,16 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package journal is the session journal of evo (D46): a local file of what
+// the calls of the tools were, for a dogfood. It is off until the user
+// turns it on in config.yaml (evo diag on), and it holds metadata only —
+// the tool, the names of its arguments, the reason of an error, consent,
+// duration and the size of the answer. No value of an argument, no answer
+// and no message goes in, so there is no id, address or secret to mask.
+// One file serves the whole dogfood, under a limit of its size; a full
+// file says so in a record of its own. Nothing is sent anywhere: the user
+// hands the file over (evo diag export).
 package journal
 
 import (
@@ -17,10 +27,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// Limit is the most the journal file holds over the whole dogfood. A record
+// is a few hundred bytes: some fifty thousand calls.
 const Limit = 16 << 20
 
 // limit is Limit; tests lower it.
@@ -120,6 +132,13 @@ func Write(r Record) {
 	_ = appendRecord(r)
 }
 
+// writeWait bounds the wait of Write for another process holding the
+// journal: a writer of one record holds it for well under this, an export
+// or a status (Describe) for longer, and then this record is lost rather
+// than the answer held up — Write runs before the call answers (D46: the
+// journal never changes a call; it waited two seconds before 1.4.1).
+// readWait is the wait of evo diag status and export, which a person runs
+// and which answer nothing else.
 var (
 	writeWait = 100 * time.Millisecond
 	readWait  = 2 * time.Second

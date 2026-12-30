@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -16,11 +17,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
-	"github.com/cloud-ru/evo-cmcp/internal/updatecheck"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/updatecheck"
 )
 
 func newDoctorCmd() *cobra.Command {
@@ -62,6 +63,8 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 			if jerr := json.Unmarshal([]byte(text), &answer); jerr != nil {
 				return jerr
 			}
+			checks, _ := cmd.Context().Value(moduleChecksKey{}).([]tools.DoctorCheck)
+			answer.Checks = append(answer.Checks, checks...)
 			if p := cmdPrinter(cmd); p.IsJSON() {
 				// The checks and ok, as since v1.0: the error is the
 				// envelope in stderr.
@@ -94,7 +97,10 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 	return engineCmd(cmd, "doctor")
 }
 
+// checkLabels are the names of doctor's checks in the human column, in the
+// CLI's language (D6; Astra's list #1835): the JSON keeps the machine name.
 var checkLabels = map[string][2]string{
+	"modules":                {"modules", "модули"},
 	"version":                {"version", "версия"},
 	"update":                 {"update", "обновление"},
 	"config":                 {"config", "настройки"},
@@ -115,6 +121,8 @@ var checkLabels = map[string][2]string{
 	"foreign intent record":  {"foreign intent record", "чужая запись намерения"},
 }
 
+// checkLabel is the name of a check as the human column shows it: its
+// label, else the name as it is (a file, a program, a service: D6).
 func checkLabel(name string) string {
 	if l, ok := checkLabels[name]; ok {
 		return i18n.T(l[0], l[1])

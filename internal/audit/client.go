@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package audit is a client for the Cloud.ru Audit Logging API
@@ -25,10 +26,10 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 const defaultBaseURL = "https://audit.api.cloud.ru"
@@ -127,7 +128,9 @@ func (c *Client) apiError(status int, body []byte) error {
 type EventPage struct {
 	Events        []map[string]any `json:"events"`
 	NextPageToken string           `json:"nextPageToken"`
-	Logs          []map[string]any `json:"logs,omitempty"`
+	// Logs is the array the spec (audit openapi-v3) names; Events is what
+	// evo read so far. List accepts either spelling (api-contract §4.2).
+	Logs []map[string]any `json:"logs,omitempty"`
 }
 
 // ListOptions filter an audit-events query. Start/End are RFC3339 (required by

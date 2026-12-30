@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -9,6 +10,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// commandExamples are the --help examples of the commands the colleague
+// guide (docs/guide.md) uses, and of every command the CLI ↔ MCP parity
+// plan added (spec.md REQ-3; TestCommandExamples_NewCommands): "lead with
+// examples" (clig.dev), as every gh command does. Commands only — the same
+// in both languages. A command that sets its own Example keeps it.
 var commandExamples = map[string]string{
 	"evo configure": `  evo configure
   evo configure --profile test

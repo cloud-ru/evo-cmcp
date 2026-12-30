@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -9,14 +10,15 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // resolveZoneID turns a zone name or UUID into a zone UUID, falling back to the
@@ -93,6 +95,8 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	// image_metadata declares the fields a buyer fills in when creating a VM;
 	// accepted as a JSON array so the caller can pass the full field spec.
 	if raw, ok := args["image_metadata"]; ok && raw != nil {
+		// A malformed argument is the caller's (USAGE), not the API's
+		// (release audit, A-003).
 		blob, err := json.Marshal(raw)
 		if err != nil {
 			return answered(usageResult(fmt.Errorf(i18n.T("image_metadata: %w", "image_metadata: %w"), err)), true), nil
@@ -113,6 +117,10 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 		return nil, err
 	}
 	req.ProjectID = eng.Config.ProjectID
+	// The project's own images (private): a name taken before the call is
+	// refused before the question (D49), so a lost answer's image found by
+	// the name is the call's own. A catalogue image of the same name is not
+	// the project's and takes no name of it.
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		imgs, err := eng.Cloud.ListImagesInProject(provision.WithCompleteList(ctx), req.ProjectID)
 		listed := make([]map[string]any, 0, len(imgs))
@@ -129,6 +137,12 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	if ans, refused := nameFree(ctx, list, i18n.T("image", "образ"), name, "image_list type=private"); refused {
 		return answered(ans, true), nil
 	}
+	// The zone, resolved before the question so that a zone that is not
+	// there is refused before it (class D15, P-Z1): the one asked for, else
+	// the configured one by its UUID or its name (resolveVMZone, as a
+	// VM's), else the source disk's — an image belongs in the zone of the
+	// disk it is made from; without that the request went out with an
+	// empty availability_zone_id and the platform answered 422.
 	zoneName := zoneRef
 	if zoneRef == "" {
 		zone, _, err := resolveVMZone(ctx, eng)
@@ -165,7 +179,7 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 			"metadata_fields":        len(req.ImageMetadata),
 		},
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: eng.Config.ProjectID, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		img, err := eng.Cloud.CreateImage(ctx, req)
 		// Cloud-init and metadata defaults can carry credentials. Also mask
@@ -229,6 +243,13 @@ func floatingIPFor(ctx context.Context, eng *engine.Engine, ref string) (*provis
 	})
 }
 
+// planFipAttach plans fip_attach, which binds an existing free floating IP
+// to a VM's primary interface. Needed whenever a VM ends up without a
+// public address — e.g. when provisioning from a large custom image takes
+// longer than the provision wizard's wait and it returns before assigning
+// one. The floating IP, the VM and its interface are found before the
+// question (D35): one that is not there is refused then, not after consent
+// (W6, G13-3).
 func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Plan, error) {
 	fipRef := stringArg(args, "fip")
 	vmRef := stringArg(args, "vm")
@@ -292,6 +313,10 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 	if ifaceID == "" {
 		return nil, usageErr("VM %s has no interface to attach to", "у ВМ %s нет интерфейса для привязки", vmRef)
 	}
+	// The address and the VM as they are (FB130-1): the address already
+	// this VM's is the answer of a repeat (D26); one that is not free, or a
+	// VM with an address of its own, is refused before the question — the
+	// attach after consent failed or moved the address off another VM.
 	vmIP, vmFIPID := (&provision.VMDetail{Interfaces: ifaces}).AttachedFloatingIP()
 	if vmFIPID == fipID || fip.BoundTo(vmID) {
 		return answered(toJSON(map[string]any{"status": "already_attached", "floating_ip": fip.IPAddress,
@@ -329,6 +354,8 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 		Preview: map[string]any{
 			"message": i18n.T("fip_attach gives the VM a public address.",
 				"fip_attach даёт ВМ публичный адрес."),
+			// The VM by the id its name resolved to too: two VMs may share a
+			// name (§6, axis 4).
 			"will_attach": willAttach,
 		},
 		Execute: func(ctx context.Context) (string, bool) {
@@ -459,6 +486,20 @@ func zoneStates(img *provision.ImageDetail) map[string]string {
 	return states
 }
 
+// A single zone being removed does not mean the whole image is going away.
+func unanimousImageState(zones []provision.ImageAvailZone) string {
+	if len(zones) == 0 {
+		return ""
+	}
+	state := strings.TrimSpace(zones[0].State)
+	for _, zone := range zones[1:] {
+		if !strings.EqualFold(state, strings.TrimSpace(zone.State)) {
+			return ""
+		}
+	}
+	return state
+}
+
 // planImageDelete plans the removal of an image (gate.go).
 func (s *Registry) planImageDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	imageID := stringArg(args, "image_id")
@@ -469,30 +510,39 @@ func (s *Registry) planImageDelete(ctx context.Context, args map[string]any) (*P
 	if err != nil {
 		return nil, err
 	}
+	// An image that is not there is already deleted (D26).
 	img, err := eng.Cloud.GetImage(ctx, imageID)
 	if err != nil {
 		return answered(s.deleteFailed("image_delete", imageID, err)), nil
+	}
+	if img == nil {
+		return nil, pager.Incomplete(i18n.T("the image card is missing", "нет карточки образа"))
+	}
+	// A shared catalogue entry can carry its publisher's project_id.
+	// Recheck the fresh card even on a confirmed call (H9).
+	if s.projectBound && (!images.IsProjectPrivate(images.FromDetail(img)) ||
+		!projectscope.SameExactID(img.ID, imageID) || !projectscope.SameExactID(img.ProjectID, eng.Config.ProjectID) ||
+		!projectscope.SameExactID(img.ProjectID, callProject(ctx))) {
+		return nil, notInProject(kindImage, imageID)
 	}
 	preview := map[string]any{"message": i18n.T("image_delete permanently removes the image. VMs already running keep working, but no new VM can be created from it.",
 		"image_delete безвозвратно удаляет образ. Уже работающие ВМ продолжат работать, но новую ВМ из него не создать."),
 		"will_delete": map[string]any{"image_id": imageID},
 	}
-	var provenProject string
-	var provenNames []string
-	if img != nil {
-		provenProject = img.ProjectID
-		provenNames = nonEmptyStrings(img.Name)
-	}
-	return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	p := &Plan{provenProject: img.ProjectID, provenNames: nonEmptyStrings(img.Name), Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := eng.Cloud.DeleteImage(ctx, imageID, eng.Config.ProjectID); err != nil {
 			return s.deleteFailed("image_delete", imageID, fmt.Errorf(i18n.T("delete image: %w", "удаление образа: %w"), err))
 		}
 		out := map[string]any{"status": "deleted", "image_id": imageID}
 		cloudText(out, "image_id")
 		return toJSON(out), false
-	}}, nil
+	}}
+	return s.deleteWithState("image_delete", imageID, p, img.State, img.Status, unanimousImageState(img.AvailZones)), nil
 }
 
+// withCloudInit is args with has_user_data_template: whether the image
+// carries a cloud-init template, which a VM booted from it runs. The
+// preview names it, as the answer's will_create does (§6, axis 4).
 func withCloudInit(args map[string]any, has bool) map[string]any {
 	out := make(map[string]any, len(args)+1)
 	for k, v := range args {

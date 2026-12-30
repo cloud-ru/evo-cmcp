@@ -1,6 +1,15 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package secretsent marks a call that sent the cloud a value that may be a
+// secret — the env of an app, the metadata of a VM's image, a cloud-init
+// template — wherever the value came from: an argument, the configuration,
+// a plan, a password evo made. The client that sends such a value marks the
+// call (Mark); the answer of a call so marked shows a refusal of the
+// service by its class, never its text, which may echo the request (Астра
+// #2257; the audit of 1.9 rc.1, A19-2, #2419). One rule, not a list of
+// arguments per tool.
 package secretsent
 
 import (
@@ -31,6 +40,9 @@ func Mark(ctx context.Context) {
 		f.set.Store(true)
 	}
 }
+
+// Note records a possible secret at an external mutation boundary.
+func Note(ctx context.Context) { Mark(ctx) }
 
 // Sent reports whether the call of ctx sent a value that may be a secret.
 func Sent(ctx context.Context) bool {

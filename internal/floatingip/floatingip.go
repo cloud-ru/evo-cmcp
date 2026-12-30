@@ -1,6 +1,17 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package floatingip is the one rule of the floating IP a deploy reserves
+// for its VM — provision, deploy, deploy_apply and the re-run of a deploy
+// that gives a VM its missing address: a create whose answer is lost is
+// not sent again in the same call, and the call that follows looks for
+// that address by its exact name before it asks to reserve another (D107;
+// «Риск», conclusion 180, У1, У2 and У4).
+//
+// The address is billed from its create, and the list of addresses may
+// not show it at once (a hypothesis: no run). A second create would
+// reserve a second billed address while the first stays bound to nothing.
 package floatingip
 
 import (
@@ -12,12 +23,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // LostError is a create of a floating IP whose answer did not say whether
@@ -246,6 +257,11 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 	return nil, &LostError{Name: req.Name, Attempt: req.Description, Err: err}
 }
 
+// Lookup reads the address a create with no answer may have made, by its
+// exact name (Find). The read outlives a cut of the call (its context
+// done), and then is made three times, interval apart: the server may make
+// the address a moment after the client hung up (review Grok on #85). It
+// says so before it reads again.
 func Lookup(ctx context.Context, cloud provision.CloudAPI, projectID, name string,
 	own func(provision.FloatingIP) bool, interval time.Duration, say func(string)) *provision.FloatingIP {
 	attempts := 1

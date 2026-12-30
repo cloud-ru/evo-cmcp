@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -12,8 +13,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // MaxNameLen is the longest name of a VM, a disk or a floating IP
@@ -39,6 +40,13 @@ func ValidName(kind, name string) error {
 			"Допустимо 1–%d символов: первая — латинская буква, дальше латинские буквы, цифры, '.', '-', '_'.", MaxNameLen))
 }
 
+// NameDefect is what is wrong with name whatever the rule of its resource:
+// empty once trimmed, a space or a line break at an end, a control
+// character, longer than max characters — in words, never the name
+// itself: a value given in the wrong place may be a secret (#2459; the
+// owner's rule: the form, without the value). What a person cannot see is
+// named, so the refusal still points at it. ok is false for a name with
+// none of these.
 func NameDefect(name string, max int) (why string, ok bool) {
 	trimmed := strings.TrimSpace(name)
 	switch {

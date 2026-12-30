@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -12,19 +13,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/iamadmin"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/iamadmin"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
+
+// whoami and doctor say who the tools work as and whether the setup works
+// (spec REQ-11, owner's decision Q2). 'evo whoami' and 'evo doctor' are
+// their commands; the checks of the machine the CLI runs on (its config
+// files, their modes, kubectl and helm in PATH) are the CLI's part of
+// doctor's answer (Caller.Doctor): over MCP they would be the server's.
 
 // ComputeBaseURL is the Compute API doctor probes (a variable for the
 // tests of the CLI).
@@ -61,7 +68,9 @@ type DoctorCheck struct {
 	Files []history.DeferredFile `json:"files,omitempty"`
 	// Auth marks a failure of the configuration or the credentials:
 	// doctor then fails with CONFIG_INVALID (exit code 2).
-	Auth    bool `json:"-"`
+	Auth bool `json:"-"`
+	// refused is the key or token IAM refused (D88): doctor then fails
+	// with its code, AUTH_FAILED, as whoami does (D94).
 	refused error
 }
 
@@ -138,6 +147,9 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 	if !s.projectBound && k.projectsErr == nil {
 		out["visible_projects"] = k.projects
 	}
+	// The roles of the key are a field more: when IAM does not tell them,
+	// the answer is the one of before and roles_note says why («Риск»,
+	// conclusion 22, У-6).
 	if k.roles != nil {
 		out["roles"] = k.roles
 		if s.projectBound && active == "" {
@@ -176,6 +188,10 @@ const keyTermWarning = 5 * 24 * time.Hour
 // of now (the answer's value: clock).
 func keyExpiresSoon(term time.Time) bool { return term.Sub(clock.Now()) <= keyTermWarning }
 
+// keyTerm is the term of the key keyID: the expiredAt of the access key of
+// the key's service account — the token's sub — with that keyId (A0-3).
+// It is zero when unknown, and note then says why: IAM did not tell (no
+// right to read the keys), the key is not in the list, it has no term.
 func (s *Registry) keyTerm(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyID string) (term time.Time, note string, refused error) {
 	sub := jwtSub(tok.Value)
 	if sub == "" {
@@ -216,6 +232,11 @@ func keyNotListed() string {
 // tokenForgetter is a provider that can drop a cached token (IAMProvider).
 type tokenForgetter interface{ Forget(value string) }
 
+// keyToken is the token whoami and doctor read the key by. A cached token
+// that names no service account (no sub: a file edited by hand, another
+// tool's token) is not the key's: it is dropped and the key exchanged
+// again, as for a revoked key (findings ledger 1.8, № 98). A token IAM has
+// just issued is kept as it is: the notes say what it lacks.
 func keyToken(ctx context.Context, tp auth.TokenProvider) (auth.Token, error) {
 	before := exchanges(tp)
 	tok, err := tp.Token(ctx)
@@ -226,6 +247,10 @@ func keyToken(ctx context.Context, tp auth.TokenProvider) (auth.Token, error) {
 	return tok, err
 }
 
+// keyFacts is what whoami and doctor read of the key, in one place: the
+// projects it sees, its roles on the project, its term — and refused, the
+// token or the key IAM refuses (D88), which is no «unknown» in either
+// (FB180-4, D94: doctor answered «ok» where whoami failed).
 type keyFacts struct {
 	projects    int
 	projectsErr error
@@ -249,6 +274,9 @@ func (s *Registry) readKey(ctx context.Context, tp auth.TokenProvider, tok auth.
 	if k.roles, k.rolesNote, k.refused = s.keyRolesOf(ctx, tp, tok, cfg.ProjectID); k.refused != nil {
 		return k
 	}
+	// The term of the key, read here only (R-26): a person issues the
+	// next key, and the agent learns when it has to ask one. A key not in
+	// its account's list is exchanged again: IAM refuses a revoked one.
 	k.term, k.termNote, k.refused = s.keyTerm(ctx, tp, tok, cfg.KeyID)
 	if k.termNote == keyNotListed() {
 		k.refused = revokedKey(ctx, tp, tok, cfg.KeyID)
@@ -256,6 +284,10 @@ func (s *Registry) readKey(ctx context.Context, tp auth.TokenProvider, tok auth.
 	return k
 }
 
+// revokedKey tells a key revoked in the console from a list that lags: the
+// cached token tok would work to its deadline while the key is gone (G10,
+// F2 of round 3 of Grok). It drops tok and exchanges the key again: IAM
+// refuses a revoked key — AUTH_FAILED naming it; a key IAM takes — nil.
 func revokedKey(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyID string) error {
 	f, ok := tp.(tokenForgetter)
 	if !ok {
@@ -267,6 +299,8 @@ func revokedKey(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyI
 	if err == nil || !errors.As(err, &ce) || (ce.Code != clierrors.CodeAuthFailed && ce.Code != clierrors.CodeAuthExpired) {
 		return err
 	}
+	// The hint of IAM's refusal — the one whoami's own refusal gives — and
+	// RefusedKeyHint only when the refusal brings none (D94).
 	hint := ce.Hint
 	if hint == "" {
 		hint = auth.RefusedKeyHint()
@@ -301,6 +335,13 @@ type keyRole struct {
 	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
+// keyRolesOf are the roles the key's service account — the token's sub —
+// has on the project, by name: its enabled permissions there (A0-2, no
+// map of tools to actions). roles is nil when they are unknown, and note
+// then says why; an empty list has a note too: a role on the organization
+// is a permission of another resource, not read here. refused is the
+// refusal of the token itself: IAM answered 401 — the token (or its key)
+// is refused, which is no «roles unknown» (D88; «Риск», conclusion 37).
 func (s *Registry) keyRolesOf(ctx context.Context, tp auth.TokenProvider, tok auth.Token, projectID string) (roles []keyRole, note string, refused error) {
 	if projectID == "" {
 		return nil, i18n.T("unknown: no project is set, and roles are given per project",
@@ -335,6 +376,9 @@ func (s *Registry) keyRolesOf(ctx context.Context, tp auth.TokenProvider, tok au
 	return roles, note, nil
 }
 
+// keyRolesCheck is doctor's check of the key's roles on the project: a
+// warning without one, «unknown» (skip) when IAM does not tell — never a
+// failure: the key may work all the same («Риск», conclusion 22, У-7).
 func keyRolesCheck(k keyFacts, projectID string) DoctorCheck {
 	roles, note := k.roles, k.rolesNote
 	switch {
@@ -411,6 +455,8 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) ([]DoctorChec
 		before := exchanges(eng.Auth)
 		tok, terr := keyToken(ctx, eng.Auth)
 		if terr != nil {
+			// The exchange refused — a revoked key with no token cached:
+			// the refusal whoami answers, one point with readKey's (D94).
 			terr = s.diagnosticError(terr)
 			c := DoctorCheck{Name: "credentials", Status: CheckFail, Detail: CheckDetail(terr),
 				Auth: clierrors.ExitCode(terr) == clierrors.ExitAuth}
@@ -424,6 +470,8 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) ([]DoctorChec
 		if exchanges(eng.Auth) != before {
 			src = i18n.T("token issued", "токен выдан")
 		}
+		// The key as whoami reads it: a key IAM refuses fails here too
+		// (D88, D94), not «ok» with a cached token.
 		k := s.readKey(ctx, eng.Auth, tok, eng.Config)
 		if k.refused != nil {
 			k.refused = s.diagnosticError(k.refused)
@@ -536,7 +584,7 @@ func (s *Registry) historyFoundScope(l history.Line) (resourceListScope, bool) {
 		return resourceListScope{}, false
 	}
 	listTool := c.list
-	if listTool == "" && listsCreatedVM(l.Tool) {
+	if listTool == "" && s.listsCreatedVM(l.Tool) {
 		listTool = s.listToolOf(l.Tool)
 	}
 	if listTool == "" {
@@ -717,7 +765,7 @@ func (s *Registry) createListKey(in intent.Intent, recordedID string) (scope res
 		return resourceListScope{}, "", false
 	}
 	listTool := c.list
-	if listTool == "" && listsCreatedVM(in.Tool) {
+	if listTool == "" && s.listsCreatedVM(in.Tool) {
 		listTool = s.listToolOf(in.Tool)
 	}
 	if listTool == "" {
@@ -932,7 +980,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			if nameOnly {
 				group := doctorNameGroup{scope: scope, name: in.Name}
 				if count := nameGroupCounts[group]; count > 1 {
-					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					shownName := quoteCloud(s.displayIntentName(in.Tool, in.Name))
 					var reason string
 					if id != "" {
 						reason = i18n.Tf("multiple open create records (%d) share the name %s (listed ID: %s). The record remains open.",
@@ -954,7 +1002,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				}
 				idKey := canonicalResourceIDKey(id)
 				if idKey != "" && claimedIDs[scope][idKey] {
-					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					shownName := quoteCloud(s.displayIntentName(in.Tool, in.Name))
 					reason := i18n.Tf("the listed resource %s (id %s) is already matched by another open record. The record remains open.",
 						"ресурс %s в списке (id %s) уже сопоставлен с другой открытой записью. Запись остаётся открытой.",
 						shownName, quoteCloud(id))
@@ -962,7 +1010,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 					continue
 				}
 				if idKey != "" && journalFound.claimed(in, scope, idKey, activeProj, s.projectBound) {
-					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					shownName := quoteCloud(s.displayIntentName(in.Tool, in.Name))
 					reason := i18n.Tf("the listed resource %s (id %s) is already matched in the journal by another operation. The record remains open.",
 						"ресурс %s в списке (id %s) уже сопоставлен в журнале с другой операцией. Запись остаётся открытой.",
 						shownName, quoteCloud(id))
@@ -1113,7 +1161,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 func (s *Registry) doctorVMIDs(pending []intent.Intent) map[pendingRecordID]string {
 	byDir := make(map[string]map[string]intent.Intent)
 	for _, in := range pending {
-		if !listsCreatedVM(in.Tool) {
+		if !s.listsCreatedVM(in.Tool) {
 			continue
 		}
 		if id, ok := strings.CutPrefix(in.Target, continuedVMArg+"="); ok && id != "" {
@@ -1213,6 +1261,8 @@ func (s *Registry) doctorOwnFoundIDs(ctx context.Context, pending []intent.Inten
 
 // configChecks show where the key settings come from.
 func (s *Registry) configChecks(cfg config.Config) []DoctorCheck {
+	// "project_id from default" read as if a default project existed: an
+	// unset project says so (release audit, R-06).
 	project := i18n.Tf("project_id from %s", "project_id из %s", projectOrigin(cfg))
 	if cfg.ProjectID == "" {
 		project = i18n.T("project_id not set", "project_id не задан")
@@ -1229,6 +1279,12 @@ func (s *Registry) configChecks(cfg config.Config) []DoctorCheck {
 		checks[0].Detail = i18n.Tf("profile %s; access key not set; %s",
 			"профиль %s; ключ доступа не задан; %s", cfg.Profile, project)
 	}
+	// Without a project every project command (vm list, vpc subnets, …)
+	// fails with CONFIG_INVALID, exit 2: doctor fails the same way, not
+	// "ok" with exit 0 (release audit, R-06).
+	// Without a key the key is the first thing to fix: the project is a
+	// warning then, and evo login sets both (plan 1.8, #1087, audit of
+	// 06.11; findings ledger 1.8, № 86).
 	if cfg.ProjectID == "" {
 		ce := clierrors.ProjectRequired()
 		st, hint := CheckFail, ce.Hint
@@ -1345,6 +1401,7 @@ func doctorVerdict(checks []DoctorCheck) error {
 	case failedN == 0:
 		return nil
 	case refused != nil:
+		// The key IAM refuses: the reason whoami gives (D94).
 		code, hint := clierrors.CodeAuthFailed, auth.RefusedKeyHint()
 		var ce *clierrors.CLIError
 		if errors.As(refused, &ce) {
@@ -1398,6 +1455,8 @@ func visibleProjects(ctx context.Context, tp auth.TokenProvider) (int, error) {
 func ScopeText(n int, known bool) string {
 	switch {
 	case !known:
+		// No name of an API: «the Organization API does not list» read as
+		// a failure (release audit 1.8, L7).
 		return i18n.T("unknown: Cloud.ru does not give a service account key the list of projects — not an error, the key works in its project",
 			"неизвестно: ключу сервисного аккаунта Cloud.ru не отдаёт список проектов — это не ошибка, ключ работает в своём проекте")
 	case n == 1:
@@ -1406,6 +1465,9 @@ func ScopeText(n int, known bool) string {
 	return i18n.Tf("%d visible to the key", "ключ видит %d "+i18n.Plural(n, "проект", "проекта", "проектов"), n)
 }
 
+// ManyProjectsWarning explains what a key that sees several projects means:
+// every command works in the configured project, and an MCP server with
+// this key can be told to work in any of them (QA P5).
 func ManyProjectsWarning(n int) string {
 	return i18n.Tf("the key sees %d projects (organization-level access): commands work in the project above "+
 		"unless --project-id says otherwise; limit a shared 'evo mcp --http' server with --allow-project",
@@ -1413,6 +1475,9 @@ func ManyProjectsWarning(n int) string {
 			"в проекте выше, если --project-id не задаёт другой; общий сервер 'evo mcp --http' ограничьте флагом --allow-project", n)
 }
 
+// tokenRefused is AUTH_FAILED for a token the cloud answered 401 to: the
+// token, or the key it came of, is refused — whoami does not answer «roles
+// unknown» with exit 0 (D88; «Риск», conclusion 37).
 func tokenRefused(err error) error {
 	return clierrors.Wrap(clierrors.CodeAuthFailed,
 		i18n.T("the cloud refused the token of the key (401)", "облако отвергло токен ключа (401)"),

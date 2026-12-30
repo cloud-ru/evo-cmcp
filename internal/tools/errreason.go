@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -18,12 +19,12 @@ import (
 
 	"github.com/minio/minio-go/v7"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // statusClientClosed is the 499 Container Apps answers a resource that is
@@ -56,6 +57,12 @@ func uncodedReason(err error, fields map[string]any) string {
 		return clierrors.CodeAPIError
 	}
 	if st := apiStatus(err); st != 0 {
+		// The status decides; the words of the answer name a missing
+		// resource only on the statuses the platform answers it with
+		// besides 404: 400 (DBaaS, register DB-13), 422 (Compute images),
+		// 499 (Container Apps). A 403, 409, 429 or 5xx whose text says
+		// «not found» is not «no such resource» (cloud-e2e 24.10:
+		// pg_create, 429 ResourceExhausted).
 		switch {
 		case st == http.StatusNotFound:
 			return clierrors.CodeNotFound
@@ -81,6 +88,10 @@ func uncodedReason(err error, fields map[string]any) string {
 		}
 		return clierrors.CodeAPIError
 	}
+	// A service client could not read the API's answer ("parse vpcs: …",
+	// "parse certmanager response: invalid character '<'" — a gateway's
+	// HTML page): the cloud answered wrong, not the call (Grok review of
+	// PR #89).
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
 	if (stderrors.As(err, &syntaxErr) || stderrors.As(err, &typeErr)) && parseAnswerRE.MatchString(answer) {
@@ -134,6 +145,11 @@ func uncodedHint(err error, reason string) string {
 // 401: …", "API returned status 422" (and its Russian text).
 var apiStatusRE = regexp.MustCompile(`\b(?:API|HTTP):? ([1-5][0-9]{2})\b|\b(?:API returned status|API вернул статус) ([1-5][0-9]{2})\b`)
 
+// parseAnswerRE is how the service clients wrap a JSON error of the API's
+// answer: "parse <what>: …", or "разбор <что>: …" in the Russian CLI
+// (i18n.T of the clients; RE2's \b does not see Cyrillic). The reason must
+// not depend on the CLI's language (review of #354). A local manifest
+// says "invalid manifest", a job file "parse job <id>".
 var parseAnswerRE = regexp.MustCompile(`\bparse [a-z_ ]+: |(?:^|[\s(:])разбор [\p{Cyrillic}a-z_ ]+: `)
 
 // operationFailedRE is an asynchronous operation the cloud reported failed

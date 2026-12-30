@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -64,6 +65,9 @@ func SubnetInZone(s *Subnet, zoneID, zoneName string) bool {
 	return zoneName != "" && strings.Contains(s.Name, zoneName)
 }
 
+// SubnetNamesOtherZone: a subnet the API gave without its zone whose name
+// carries another zone's name ("Default_ru.AZ-1" for a VM in ru.AZ-3) — the
+// same name rule as PickSubnet (review Grok on #86).
 func SubnetNamesOtherZone(s *Subnet, zoneID string, zones []*AvailabilityZone) bool {
 	if s.AvailabilityZoneID != "" {
 		return false

@@ -1,6 +1,14 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package marketplace is the read-only showcase of what Cloud.ru offers to
+// deploy: the VM images of the shared catalogue (operating systems and
+// Marketplace products) and the Managed Kubernetes addons, in one list.
+//
+// It installs nothing. Each row names the command of its own tree that
+// deploys it (evo vm create --image, evo k8s add-addon): one unified install
+// command was decided against (PR #65).
 package marketplace
 
 import (
@@ -13,11 +21,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/mk8s"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/mk8s"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // The kinds of a row.

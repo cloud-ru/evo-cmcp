@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -9,11 +10,11 @@ import (
 	"net/http"
 	"net/netip"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/secretsent"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 // fieldSet are the keys of an object a surface may show; a key's own set,
@@ -37,6 +38,20 @@ type publicObject struct {
 	keys  fieldSet
 }
 
+func noteModuleSecrets(op *ExternalOp, ctx context.Context) {
+	if len(op.SecretArgs) > 0 || len(op.ObjectArgs) > 0 {
+		secretsent.Note(ctx)
+	}
+}
+
+// secretWrites are the tools with a secret input (CLISpec.SecretFiles):
+// the service that took the secret may quote it back, in the text of a
+// refusal or in a field of what it made. Their answer shows of the
+// service's only the fields the specification of the object declares (the
+// requests of scripts/api-contract-fields.json), and a refusal of the
+// service by its class, not its text (Астра, full audit of 14.11, findings
+// 02 and 03). TestSecretWrites_EveryToolWithASecretInput keeps the list
+// closed.
 var secretWrites = map[string]publicObject{
 	"secret_create":      {field: "secret", keys: secretKeys},
 	"secret_add_version": {field: "version", keys: secretVersionKeys},
@@ -118,7 +133,7 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	if st, ok := m[apiStatusField].(float64); ok {
 		status = int(st)
 	}
-	unknown := intent.OutcomeUnknown(reason, status)
+	unknown := !refused && intent.OutcomeUnknown(reason, status)
 	var msg string
 	switch {
 	case status == http.StatusRequestTimeout:
@@ -197,7 +212,7 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 		if provision.IsRejectedSeeMessageHint(hint) {
 			delete(out, "hint")
 		}
-	case provision.IsRejectedSeeMessageHint(hint) || (hint == "" && isHiddenClientRejection(status)):
+	case provision.IsRejectedSeeMessageHint(hint) || (hint == "" && (refused || isHiddenClientRejection(status))):
 		out["hint"] = hiddenRefusalHint(status)
 	}
 	if c := callerOf(ctx); c != nil && c.Err != nil {

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package mk8s
@@ -9,8 +10,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
+
+// Versions of addon releases and the cluster requirements they carry.
+// The API does not order releases (api-probe #5: traefik ascending, the
+// others descending), so "latest" is picked here by semver.
 
 // Support modes of a release, without the SUPPORT_MODE_ prefix the live API
 // adds (the spec lists them bare).

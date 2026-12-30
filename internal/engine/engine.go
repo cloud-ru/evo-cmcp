@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -8,17 +9,17 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	"github.com/cloud-ru/evo-cmcp/internal/deploy"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
-	"github.com/cloud-ru/evo-cmcp/internal/verify"
-	"github.com/cloud-ru/evo-cmcp/internal/vmstage"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/deploy"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/verify"
+	"github.com/shatim-ops/evo-cli/internal/vmstage"
 )
 
 // Engine orchestrates all CLI operations.
@@ -41,7 +42,10 @@ type Engine struct {
 	SSHKeyLoader func() (privPEM []byte, pubKey string, err error)
 
 	// Timings overrides poll/retry waits; zero fields keep production defaults.
-	Timings    Timings
+	Timings Timings
+	// QuotaProbe reads the project's quotas for the preview of a VM (D60):
+	// nil — the preview says nothing of them; ErrQuotasForbidden — the key
+	// reads none.
 	QuotaProbe func(ctx context.Context, tp auth.TokenProvider, projectID string) error
 	// Probe runs post-deploy health checks; nil means verify.Check.
 	Probe func(ctx context.Context, ip string, ports []int, timeout time.Duration) []verify.ProbeResult
@@ -69,7 +73,11 @@ type Engine struct {
 	portsOnlyFromGroups []sgrules.GroupOnlyPort
 	// now is the clock of the bound (past); nil: time.Now. A test brings
 	// the bound at a point of the deploy with it, not by the wall clock.
-	now     func() time.Time
+	now func() time.Time
+	// decided: the error deploy returns was decided by atBound, and the
+	// record was written by that decision; the deferred atBound keeps it
+	// (FB171-4: two readings of the clock gave the record one answer and
+	// the caller another).
 	decided bool
 	// mcp records whether the running Deploy was invoked over MCP rather than
 	// the CLI so post-VM failure hints name the caller's own commands.
@@ -119,7 +127,10 @@ type DeployOptions struct {
 	// ExpectedTarget, when non-nil, is verified under state.Lock against the
 	// effective project, action (create/update), planned VM name, compose hash
 	// and target VM/attempt identity before any cloud write, SSH connect or upload.
-	ExpectedTarget      *DeployTarget
+	ExpectedTarget *DeployTarget
+	// ExpectedComposeHash, when non-empty, is compared directly against the
+	// single Compose snapshot parsed for upload (R-38) before any cloud write,
+	// SSH connect or upload.
 	ExpectedComposeHash string
 	ComposeFile         string
 	Flavor              string // "auto" or explicit flavor name
@@ -145,7 +156,10 @@ type DeployOptions struct {
 	// Gate so Deploy re-verifies pending receipts and held floating IPs under
 	// state.Lock right after interactive confirmation before committing state.
 	GateExpectedTarget *DeployTarget
-	Until              time.Time
+	// Until bounds the waits of deploy for the cloud and the VM (D69: the
+	// budget of an MCP call); zero, the CLI: none. Past it, Deploy returns
+	// *InProgress with what goes on, and the stages on the VM go on.
+	Until time.Time
 	// OnVMAccepted, when set, is called as soon as the VM ID of this deploy is
 	// known (before persisting deployment state on create, and after consent on
 	// update) so an intent receipt keeps the VM link even on SIGKILL.

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package postgresql is a client for the Cloud.ru Managed PostgreSQL API
@@ -20,12 +21,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/dbaas"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/receipt"
+	"github.com/shatim-ops/evo-cli/internal/dbaas"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/receipt"
 )
 
 const defaultBaseURL = "https://postgresql.api.cloud.ru"
@@ -308,7 +309,8 @@ func (c *Client) CreateUser(ctx context.Context, clusterID string, body map[stri
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, c.apiError(status, data)
+		// Any error body can echo the password. Classify by status alone.
+		return nil, c.apiError(status, nil)
 	}
 	// The receipt names the user (User.name, required).
 	return receipt.Decode(data, receipt.Text("name"))

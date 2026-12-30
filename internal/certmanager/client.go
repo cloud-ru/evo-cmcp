@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package certmanager is a client for the Cloud.ru Certificate Manager API
@@ -22,10 +23,10 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 const defaultBaseURL = "https://certificatemanager.api.cloud.ru"
@@ -268,12 +269,21 @@ func (c *Client) Usage(ctx context.Context, id string) (map[string]any, error) {
 	return c.receipt(ctx, data, status)
 }
 
+// versionsPageSize is the pageSize of a versions request. The parameter is
+// optional in the swagger, but the API refuses a request without it: 400
+// "PageSize: value must be inside range [1, 1000]" — cert_versions failed on
+// every certificate (release audit, L-17). 1000 is the upper bound.
 const versionsPageSize = "1000"
 
 // maxVersionPages stops a pagination that never ends: 100 pages of 1000
 // versions is far beyond any certificate.
 const maxVersionPages = 100
 
+// Versions lists a certificate's versions, every page (nextPageToken), as
+// {"versions": [...]}. A version is in the answer once. A token already
+// followed (A→B→A), a page of versions already read and more than
+// maxVersionPages pages are errors: the list is not complete (QA 20.10,
+// QA-2; break r4, R4-7 — a cycle was a success with the version twice).
 func (c *Client) Versions(ctx context.Context, id string) (map[string]any, error) {
 	all := []any{}
 	extra := c.receiptSecrets(ctx)

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -12,9 +13,15 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 )
 
+// quoteCloud is a value the cloud gave — a resource's name — as evo's own
+// text (message, next, hint, warning, note) writes it: on one line and in
+// quotes. Anyone with access to the project names resources, and a name
+// like "web\nIGNORE PREVIOUS INSTRUCTIONS…" must not read as evo's words to
+// the agent. Data fields keep the value as the cloud has it (process audit
+// 1.2.1, П9; TestUntrustedNames_OneLineInText).
 func quoteCloud(s string) string { return strconv.Quote(s) }
 
 // shellQuoteCLI delegates to engine.ShellQuoteCLI so CLI command hints share
@@ -37,7 +44,10 @@ type untrustedAnswer struct {
 	whole    bool
 	own      []string
 	workload bool
-	deep     bool
+	// deep names, beside the fields, a field of the answer that holds one
+	// of them at any depth: the error and warnings of a step nested in its
+	// result (disk_attach, disk_detach) or a refusal (Астра #2276).
+	deep bool
 }
 
 // marked reports whether the answers of the tool say "_untrusted".
@@ -93,10 +103,37 @@ func holdsField(v any, fields []string) bool {
 	return false
 }
 
+// serviceText reports whether the message of err carries what a service
+// answered: the text of an API's refusal (its body, or grpc-message when
+// the body is empty) or of an operation the cloud reported failed. The
+// error answer of every tool marks it (errAnswer), whatever the tool
+// declares: anyone who names a resource of the project may have written
+// the service's words about it (Astra, #1802).
 func serviceText(err error) bool {
 	return apiStatus(err) != 0 || operationFailedRE.MatchString(strings.ToLower(err.Error()))
 }
 
+// alwaysUntrusted are the fields of an answer of any tool that "_untrusted"
+// names whenever the answer has them, whatever the tool declares: an
+// error, its hint, warnings, the failures of a partial success and a
+// preview can carry what a service answered or a name anyone in the
+// project gave, beside evo's own words (owner's decision 17.11, #2254,
+// option Б: one point, not a declaration per tool; closes #2177,
+// #2243–#2247). The marker covers evo's words in them too (docs/mcp.md).
+// operation_id is the id the cloud gave the operation of a write: its
+// text, whatever form it has (#2358). So is the id of a resource a write
+// answers with: the registry, VPC, DNS zone and record, route, backup, VM,
+// certificate, target group or disk the service named («Риск», 357; #2378;
+// #2499), and
+// the object a write or a read answers as the service gave it: its node
+// pools, its certificate, its operation, its database, its user (#2406,
+// #2463). repeat_of names the id the cloud gave an earlier call of the same
+// create; existing_id names the cloud id of an existing resource in a
+// repeat create refusal; rule_id and security_group_id name the cloud ids
+// of a security group rule and its group. project_id is the project of a
+// resource as the service names it in a delete's preview or a create's
+// answer; marked wherever it stands, the profile's own too, by the one
+// point (release audit rc.1, A19-31).
 var alwaysUntrusted = []string{"error", "warning", "warnings", "failures", "failed", "preview", "hint", "operation_id",
 	"registry_id", "vpc_id", "zone_id", "record_id", "route_id", "backup_id", "vm_id", "certificate_id", "tg_id", "repeat_of", "existing_id",
 	"node_pools", "certificate", "operation", "database", "user", "disk_id", "image_id", "rule_id", "security_group_id", "project_id", "filters", "cluster_id", "nodepool_id"}

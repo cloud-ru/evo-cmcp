@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -17,22 +18,22 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/s3"
-	"github.com/cloud-ru/evo-cmcp/internal/stack"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/s3"
+	"github.com/shatim-ops/evo-cli/internal/stack"
 )
 
 // --- stack orchestrator: crank-driven, disk-persisted multi-resource deploys ---
@@ -962,6 +963,14 @@ func (s *Registry) stackDNSRecord(ctx context.Context, args map[string]any, reco
 // may read and still be the step's own (cloud and local clocks differ).
 const vmClockSkew = 2 * time.Minute
 
+// findStepResource looks up what a step may have created when its create
+// answer is unknown. A VM (provision) is the step's own only when its name
+// matches AND it was created after the step started: the name alone could
+// be a user's VM, which stack_destroy would then delete (QA R3/R8 class).
+// state is the VM's state ("" for other kinds). Steps that never started,
+// or VMs without a creation time, are not adopted. A step that holds the
+// id of its resource finds that one or nothing: another of the same name
+// is not the step's (Астра, #1766).
 func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, state string) {
 	f, ok := stepFinder(st)
 	if !ok {
@@ -1228,6 +1237,10 @@ func stackAccessError(err error, compact map[string]any) string {
 	return errAnswer(err, fields)
 }
 
+// failStep ends a step and its job in error: msg is the job's error, reason
+// the class of what ended it (a code of internal/errors; "" — the tool
+// answered none — is API_ERROR), which stack_status names in error_reasons
+// (G140-5). Every step that ends in error ends here.
 func failStep(job *stack.Job, st *stack.Step, reason, msg string) {
 	if reason == "" {
 		reason = clierrors.CodeAPIError
@@ -1239,11 +1252,25 @@ func failStep(job *stack.Job, st *stack.Step, reason, msg string) {
 // maxStepAttempts bounds create retries per step (transient-error tolerance).
 const maxStepAttempts = 4
 
+// maxStepMissing and stepMissingFor bound how long a waiting step may not
+// find its resource by its id before the step ends: so many misses, and so
+// long since the first. A read right after a create may lag behind it,
+// and a client that polls stack_status often would spend a count alone in
+// seconds («Риск», 230, У2). stepMissingFor is a hypothesis until a probe
+// measures the lag of the platform's reads after a create.
 const (
 	maxStepMissing = 4
 	stepMissingFor = 10 * time.Minute
 )
 
+// stepMissing counts a crank that did not find the resource of waiting
+// step st by its id (why says how; check is the read that would tell),
+// and ends the step once the misses reach maxStepMissing and stepMissingFor
+// has passed since the first: the step does not wait on the resource
+// forever, nor end done with an output that is not there. The answer says
+// what is known — not found by its id — not that the resource is gone: it
+// may be there and billed, and stack_destroy of the job removes it by its
+// id («Риск», 230, У1). It reports whether the step ended.
 func stepMissing(job *stack.Job, st *stack.Step, why, check, reason string) bool {
 	// The first miss is a value of the answer (the detail, the text the
 	// step ends with): internal/clock. The limit is counted from it on the
@@ -1277,11 +1304,21 @@ func foundAgain(st *stack.Step) {
 	st.Missing, st.MissingSince = 0, time.Time{}
 }
 
+// stepRead reads the resource of step st by its id, with the read of its
+// own kind among the reads of its operation's resource (operationReads of
+// its PollTool: tg_create — tg_get), else with those reads in order: found
+// when one reads it; ok false when no read can tell — the operation has no
+// read, or a read failed otherwise than NOT_FOUND, whose reason says why
+// (then the id is not checked, and the step does not end done on it:
+// Астра, #1830, #1866; «Риск», 239). check is the addressed read the
+// answer names.
 func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (card map[string]any, found, ok bool, reason, check string, noState bool) {
 	reads := operationReads[st.PollTool]
 	own := strings.TrimSuffix(st.Tool, "_create") + "_get"
 	for _, r := range reads {
 		if r.tool == own {
+			// Another kind's read of the same operation says nothing of
+			// this step's resource («Риск», 239, У2).
 			reads = []resourceRead{r}
 			break
 		}
@@ -1697,18 +1734,22 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					}
 					if id != "" {
 						f, _ := stepFinder(st)
+						// A taken name, as a create refuses one (D28).
 						failStep(job, st, clierrors.CodeUsage, fmt.Sprintf("%s: %q is already taken by an existing resource (%s) — rename it in the manifest, or remove the existing one", st.Key, f.name, quoteCloud(id)))
 						return
 					}
 				}
 				if st.StartedAt.IsZero() {
-					st.StartedAt = time.Now()
+					st.StartedAt = clock.Now()
 				}
 				args := substituteRefs(st.Args, job.Outputs)
 				// stack_apply was confirmed for the whole stack. Jobs planned
 				// before provision and s3_put got their gates lack the flag.
 				args["confirmed"] = true
 				if st.Tool == "provision" && st.ResourceID != "" {
+					// The repeat goes on with the step's VM and no other: a VM
+					// gone since is refused, not made again (D102; «Риск»,
+					// conclusion 216, У2).
 					args["vm_id"] = st.ResourceID
 				}
 				hadPossibleCreate := st.MayHaveCreated()
@@ -1801,6 +1842,8 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 				}
 				if err != nil {
 					st.Detail = err.Error()
+					// The class of the refusal, as its tool answered it, for
+					// the branches below that end the step on it (G140-5).
 					reason, _ := res["reason"].(string)
 					if preWriteFail {
 						// Failed inside the tool's read-only planner before any
@@ -1836,6 +1879,23 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s kept for stack_destroy)", st.Key, err.Error(), quoteCloud(id)))
 						return
 					}
+					// The tool refused a name a resource already has
+					// (existing_id; release audit, L-32). Unless the step
+					// resumes after a cut-off create, that resource is not
+					// known to be the job's: adopting it by name below would
+					// hand it to stack_destroy. Only on the first try it was
+					// refused; a retry after an attempt that failed before
+					// its create adopted a user's cluster the same way
+					// (final audit, stage 1). An attempt whose create did go
+					// through with its answer lost leaves its resource
+					// named here, for the user to keep or delete.
+					// The step's own resource (the VM a repeat of provision
+					// goes on with, D102) is gone: final at once. Neither a
+					// resource found by name nor another create is the
+					// step's (Астра, #1766; «Риск», 216).
+					// VM_NOT_FOUND says the step's VM is gone; NOT_FOUND may
+					// be about another thing (an image), the resource still
+					// there: kept for stack_destroy («Риск», 222, У1).
 					switch {
 					case st.ResourceID == "":
 					case reason == clierrors.CodeVMNotFound:
@@ -1853,6 +1913,12 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 							"if an earlier attempt of this step created it, delete it or keep it: the stack does not adopt it by name", st.Key, err.Error(), quoteCloud(ex)))
 						return
 					}
+					// The cloud refused the create on purpose — the call is
+					// wrong (USAGE), names what is not there (NOT_FOUND), or
+					// got a 4xx — and nothing was made: a retry meets the same
+					// refusal, and a resource of the step's name is not the
+					// step's (G130-04, G130-24; D41). RefusedAttempts stays
+					// separate from Attempts so MayHaveCreated remains false.
 					if !resumed && !hadPossibleCreate && createRefused(res, err) {
 						st.RefusedAttempts++
 						failStep(job, st, reason, fmt.Sprintf("%s: %s", st.Key, err.Error()))
@@ -1909,11 +1975,21 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					continue
 				}
 				if st.Tool == "provision" && firstStr(res, "status") == "creating" {
+					// The VM is made and still coming up when the call's
+					// budget ended (D69): neither made nor failed. The step
+					// stays pending with its VM, for stack_destroy; the next
+					// crank repeats provision, which adopts the VM and
+					// finishes it. No attempt is used.
 					st.ResourceID = firstStr(res, "vm_id")
 					st.Detail = fmt.Sprintf("VM %s is %s; the next stack_status finishes it", quoteCloud(st.ResourceID), quoteCloud(firstStr(res, "vm_status")))
 					continue
 				}
 				if st.ReadyKind == "" {
+					// synchronous — capture what it made (Decl.Created) and
+					// finish. An answer that names nothing is not success:
+					// the step made something billed or nothing, and only
+					// its name can tell (G13-14: it was "ok", and
+					// stack_destroy kept the SNAT gateway).
 					id := createdRef(st.Tool, args, res)
 					if id == "" {
 						id, _ = s.findStepResource(ctx, st)
@@ -1956,6 +2032,13 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 	}
 }
 
+// createRefused reports a step create the cloud refused on purpose: its
+// answer's reason is USAGE, NOT_FOUND or CONFIG_INVALID, or the error
+// carries a 4xx status other than 408 and 429. Unlike lostCreate (which
+// via intent.DefiniteRefusal treats 429 as a definite refusal and 408 as
+// an unknown outcome, D42), a stack step excludes 429 as well so
+// rate-limited creates can be retried. No status, 408, 429, or 5xx is
+// not a refusal here.
 func createRefused(res map[string]any, err error) bool {
 	switch reason, _ := res["reason"].(string); reason {
 	case clierrors.CodeUsage, clierrors.CodeNotFound, clierrors.CodeConfigInvalid,
@@ -1977,8 +2060,16 @@ func firstStr(m map[string]any, keys ...string) string {
 
 // --- handlers ---
 
+// unknownPathsNamed is how many unknown paths a refusal of a manifest
+// names: all at once, so a caller fixes them in one round, but not an
+// answer without bound (D108; «Риск», 186, У9).
 const unknownPathsNamed = 20
 
+// unknownManifestFields is the refusal of a manifest with fields its type
+// does not have: each path with the nearest name, then the fields of each
+// level once, in the error and in unknown_fields and known_fields (D108;
+// «Риск», 186, У1, У9). The names are the caller's text: quoted
+// (fieldSegment) and marked untrusted (Decl.Untrusted).
 func unknownManifestFields(unknown []unknownField) string {
 	more := 0
 	if len(unknown) > unknownPathsNamed {
@@ -2055,6 +2146,8 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	if !ok {
 		return usageT("'manifest' is required (object describing the stack)", "нужен 'manifest' — объект с описанием стека"), true
 	}
+	// A field the manifest's type does not have would be dropped by the
+	// decoding: refused here, every one at once, before any request (D108).
 	if unknown := unknownFields(raw, reflect.TypeOf(stack.Manifest{}), "manifest"); len(unknown) > 0 {
 		return unknownManifestFields(unknown), true
 	}
@@ -2065,6 +2158,10 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	if err != nil {
 		return errResult(err), true
 	}
+	// A scope field of the manifest given empty is refused here, at the
+	// plan: decoded, it reads as «not set» and the step would work in the
+	// zone or the project of the profile (D100) — or stop a stack half
+	// made.
 	if path := emptyScopeField(canon, "manifest"); path != "" {
 		return errResult(clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("%s is empty; nothing was planned", "%s пустой; план не создан", path),
@@ -2079,6 +2176,10 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	if m.Name == "" {
 		return usageT("manifest.name is required", "нужен manifest.name"), true
 	}
+	// A public record on a balancer without an external address points at
+	// an address the internet does not reach: the stack would look done
+	// and serve nothing (D64, FB15-47). The default of nlb.external stays.
+	// Read nothing: refused before the cloud is asked.
 	if d := m.DNS; d != nil && (d.Target == "" || d.Target == "lb") && m.NLB != nil && !m.NLB.External {
 		return errResult(clierrors.New(clierrors.CodeUsage,
 			i18n.T("manifest.dns.target=lb points the record at the balancer, but manifest.nlb.external is not set: the balancer gets no external address and the record would point at an address the internet does not reach; nothing was planned",
@@ -2225,6 +2326,10 @@ func validateStackManifest(canon map[string]any) error {
 	return nil
 }
 
+// stackKinds are the kinds of the resources the steps of a stack create,
+// by the step's tool: the class of each one's price is its kind's
+// (engine price classes). A step tool without a line here fails
+// TestStackPlan_EveryStepHasAKind.
 var stackKinds = map[string]string{
 	"vpc_create":        engine.ResourceVPC,
 	"pg_create":         engine.ResourcePGCluster,
@@ -2241,6 +2346,16 @@ var stackKinds = map[string]string{
 	"dns_record_create": engine.ResourceDNSRecord,
 }
 
+// stackCost is the price of the resources of stack job j, as their own
+// create tools name it (owner's decision 04.11): the VM and the
+// PostgreSQL cluster by the preview of provision and of pg_create — the
+// price-calculation API, else the rate card, and the tariff of
+// PostgreSQL — and every other resource by the class of its kind. A
+// resource without a price has no sum, only why; the total adds the
+// priced ones and the note says what it leaves out. The planners only
+// read; a planner that refuses (the VM's name taken, no subnet) leaves
+// its resource without a price here, and the step refuses at apply as it
+// would.
 func (s *Registry) stackCost(ctx context.Context, j *stack.Job) map[string]any {
 	planners := map[string]Planner{"provision": s.planProvision, "pg_create": s.planPgCreate}
 	lines := []map[string]any{}
@@ -2311,6 +2426,9 @@ func (s *Registry) stackCost(ctx context.Context, j *stack.Job) map[string]any {
 	}
 }
 
+// checkStackSecrets refuses a secret path that is not free: one the Secret
+// Manager has, or one another stack's job may have made. The stack would
+// take that secret over, and its destroy would delete it (G130-24, D41).
 func (s *Registry) checkStackSecrets(ctx context.Context, m *stack.Manifest) error {
 	if len(m.Secrets) == 0 {
 		return nil
@@ -2345,6 +2463,13 @@ func (s *Registry) checkStackSecrets(ctx context.Context, m *stack.Manifest) err
 	return nil
 }
 
+// normalizeStackVM resolves the image and the zone of the stack's VM at
+// plan time and writes their UUIDs into the manifest: vm.image (name or
+// UUID, as provision's image), else the server's CLOUDRU_IMAGE_ID; vm.zone
+// (name or UUID), else CLOUDRU_REGION. A missing, unknown or closed one is
+// refused here, before anything is created: the vm step used to fail
+// after the earlier steps were live (release audit, L-36). Returns what
+// the plan shows for the VM.
 func (s *Registry) normalizeStackVM(ctx context.Context, vm *stack.VMSpec, flavor *provision.Flavor) (map[string]any, error) {
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -2382,6 +2507,10 @@ func (s *Registry) normalizeStackVM(ctx context.Context, vm *stack.VMSpec, flavo
 	if err := provision.ClosedZoneError(zones, zone.ID); err != nil {
 		return nil, err
 	}
+	// A flavor named by the manifest not in the VM's zone: refused here, as
+	// provision refuses it (D67). The flavor is the one normalizeManifest
+	// found in its read of the catalogue (FB160-19): no second read, and so
+	// no read that fails into a skipped check.
 	if flavor != nil {
 		if err := engine.FlavorOutOfZone(flavor, &deployplan.RefSpec{ID: zone.ID, Name: zone.Name}); err != nil {
 			return nil, clierrors.Prefix("vm.flavor: ", err)
@@ -2392,6 +2521,19 @@ func (s *Registry) normalizeStackVM(ctx context.Context, vm *stack.VMSpec, flavo
 		"zone": firstNonEmptyStr(zone.Name, zone.ID)}, nil
 }
 
+// normalizeManifest validates a stack manifest and fills in safe defaults BEFORE
+// planning, so a malformed field fails fast at plan time (nothing is created)
+// instead of wedging the whole stack in "error" mid-deploy — the failure mode
+// that an empty s3 bucket produced (s3_put needs bucket+key → 4 retries → the
+// job goes "error" though snat/secret/vm already deployed).
+//
+// It returns per-object s3 notes (the resolved bucket/key) for transparency,
+// and the catalogue's entry of the flavor the manifest names (nil for auto
+// or none), for the zone check of normalizeStackVM.
+// The project's buckets are listed once: an object without a bucket takes
+// the only one, and a bucket the manifest names must be among them — the
+// stack does not create buckets, and its s3 step failed after the steps
+// before it were created (G13-13, W7).
 func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]string, *provision.Flavor, error) {
 	var flavor *provision.Flavor
 	// --- VM flavor: validate at plan time so a bad name fails fast here rather
@@ -2466,6 +2608,8 @@ func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]
 				return nil, nil, fmt.Errorf(i18n.T("s3[%d].bucket is empty and this project has %d buckets %v — set s3[%d].bucket explicitly", "s3[%d].bucket пуст, а в проекте %d бакетов %v — задайте s3[%d].bucket"), i, len(buckets), buckets, i)
 			}
 		}
+		// A name S3 cannot take fails the s3 step after the steps before it
+		// were created: refused here, before the consent (D19).
 		if err := s3.CheckBucketName(m.S3[i].Bucket); err != nil {
 			return nil, nil, clierrors.Prefix(fmt.Sprintf("s3[%d].bucket: ", i), err)
 		}
@@ -2478,6 +2622,8 @@ func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]
 				i18n.T("Create it with s3_bucket_create (evo s3 bucket-create) or name one of s3_buckets, then plan again.",
 					"Создайте его через s3_bucket_create (evo s3 bucket-create) или укажите бакет из s3_buckets и спланируйте снова."))
 		}
+		// An object already at the key is not the stack's: its s3 step
+		// would overwrite it and stack_destroy delete it (G130-03, D41).
 		objs, err := cli.ListAllObjects(ctx, m.S3[i].Bucket, m.S3[i].Key)
 		if err != nil {
 			return nil, nil, fmt.Errorf(i18n.T("s3[%d]: list objects: %w", "s3[%d]: список объектов: %w"), i, err)
@@ -2516,6 +2662,10 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 	if id == "" {
 		return answered(usageT("'job_id' is required (from stack_plan)", "нужен 'job_id' (из stack_plan)"), true), nil
 	}
+	// What refuses the call refuses it before the question (axis 1 of
+	// CLAUDE.md §6, D35): a job not there, of another project, or
+	// destroyed. The execution checks again under the job's lock: another
+	// process may have changed the job since.
 	job, err := s.appliableJob(id)
 	if err != nil {
 		return nil, err
@@ -2561,6 +2711,8 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 			warnings = append(warnings, i18n.Tf("the job is stopped by %d step(s) in error (failed_steps): the consent runs the steps that do not wait on them, and the job does not end done; whether to remove what it made (stack_destroy) — ask the person",
 				"задание остановлено шагами с ошибкой (failed_steps): %d — согласие выполнит шаги, которые от них не зависят, но задание не завершится; удалять ли созданное (stack_destroy) — спросите человека", len(failed)))
 		}
+		// The price of what the consent makes: the steps it creates, as
+		// stack_plan prices the job (CLAUDE.md §6, axes 1 and 4).
 		if !job.Done() {
 			pending := *job
 			pending.Steps = steps
@@ -2603,6 +2755,9 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 		if warning := stackVMAccessWarning(ctx, job); warning != "" {
 			return errResult(clierrors.New(clierrors.CodeConfigInvalid, warning, "")), true
 		}
+		// Done before this call: the call creates nothing, and its answer
+		// says so, as the question does — a call sent with confirmed at
+		// once never sees the question («Риск», conclusion 139).
 		unchanged := job.Done()
 		s.advance(ctx, job)
 		if e := job.Save(); e != nil {
@@ -2619,6 +2774,10 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 	}}, nil
 }
 
+// checkStackVMKeys validates local user SSH keys (and any explicit VM
+// image_metadata keys carried on a saved provision step) before stack_plan
+// makes cloud/IAM requests or persists a job, and before stack_apply asks for
+// consent or starts executing steps (D15, D134).
 func (s *Registry) checkStackVMKeys(ctx context.Context, stepArgs map[string]any) error {
 	if err := engine.CheckUserAuthorizedKeys(s.stackVMStateDir(ctx)); err != nil {
 		return err
@@ -2637,6 +2796,8 @@ func (s *Registry) checkStackVMKeys(ctx context.Context, stepArgs map[string]any
 	return nil
 }
 
+// checkStackJobVMKeys checks SSH keys for any pending VM step of job before
+// stack_apply asks for consent or advances the job (D15, D134).
 func (s *Registry) checkStackJobVMKeys(ctx context.Context, job *stack.Job) error {
 	if job == nil {
 		return nil
@@ -2675,6 +2836,13 @@ func notShown(v any) string {
 	return fmt.Sprintf("(not shown: %d bytes)", len(s))
 }
 
+// stepMade reports whether the resource of step st is made already, as
+// advance takes it: the step waits for it to be ready; a create was cut
+// off and its resource found (advance adopts it); or the VM of a
+// provision step is coming up (D69), which the next crank repeats with
+// the step's VM (vm_id) — a VM gone since is refused, not made again
+// (D102). Any other pending step is created, whatever id it holds
+// («Риск», conclusion 216, У1, У2).
 func stepMade(st *stack.Step) bool {
 	switch {
 	case st.Interrupted && st.VMRequest != "":
@@ -2690,6 +2858,21 @@ func stepMade(st *stack.Step) bool {
 	}
 }
 
+// stackSteps sorts the steps of job not done yet for the question of
+// stack_apply (CLAUDE.md §6, axis 4). create is what the consent makes:
+// each step, its tool and the arguments it is called with, but confirmed
+// — a reference to the resource of another step is "$" and its key; steps
+// are those steps, for their price. finish is what is made already
+// (stepMade): the step, its tool, the resource's id and the step's state
+// — the consent waits for it or finishes it, and pays for no new one
+// (Астра, #1748). failed is the steps in error, which stop the job: the
+// step, its tool, the class of its failure, its words and the resource it
+// left for stack_destroy («Риск», conclusion 216, У3).
+//
+// An argument that holds a secret (CLISpec.SecretFiles of the step's
+// tool) is named, its value is not (CLAUDE.md §4); nor is the value of
+// stack.HiddenArgs, which the job file does not keep either: the question
+// gives its size.
 func (s *Registry) stackSteps(job *stack.Job) (create, finish, reconcile, failed []map[string]any, steps []*stack.Step) {
 	create, finish = []map[string]any{}, []map[string]any{}
 	for _, st := range job.Steps {
@@ -2973,12 +3156,16 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 		waitBudget = 1
 	}
 	deadline := time.Now().Add(time.Duration(waitBudget) * time.Second)
+	// The VM passwords of every crank of this call: each crank reloads the
+	// job, and the answer of the call shows them once (FB121-7).
 	shown := map[string]string{}
 	compact := func(job *stack.Job) map[string]any {
 		for step, pw := range shown {
 			job.ShowPassword(step, pw)
 		}
 		out := s.compactJob(ctx, job)
+		// A job the cloud is still deleting moves only by stack_destroy:
+		// polling stack_status would never see done or error (FB180-15).
 		if job.DeletionsPending() {
 			stackDestroyNext(out, job.ID)
 		}
@@ -3042,6 +3229,15 @@ var stackTeardown = []string{
 	"snat_create", "ar_create", "pg_create", "provision", "secret_create", "s3_put", "vpc_create",
 }
 
+// stepMayHaveCreated reports whether a step may have reached the cloud: it
+// ran (running, waiting, error after a try) or its create was cut off. Only
+// such a step is looked up by name at destroy: a step that never ran owns
+// nothing, and a resource with its name belongs to someone else — deleting
+// it destroyed a foreign cluster (QA r3 R3).
+// stackDestroyNext is the next step of a job the cloud is still deleting, the
+// same in the answers of stack_destroy and stack_status: the same call
+// re-checks them and finishes what waits for them — a VM's floating IP and
+// record (D69); stack_status does not move it (D96, FB180-15).
 func stackDestroyNext(out map[string]any, id string) {
 	out["next"] = i18n.Tf("Call stack_destroy with job_id %s and confirmed=true again until 'deleting' is empty.",
 		"Повторяйте evo stack destroy %s, пока список deleting не опустеет.", id)
@@ -3179,12 +3375,16 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		if err != nil {
 			return errResult(err), true
 		}
+		// A 404 from another project would read as "already gone" and the job
+		// would be marked destroyed with its resources still billed (QA P2).
 		if s.projectBound {
 			ctx = withCallProject(ctx, job.ProjectID)
 		}
 		if job.ProjectID != "" {
 			noteIntentProject(ctx, job.ProjectID)
 		}
+		// confirmed=true answers as the preview: the CLI's --yes stops at the
+		// preview's already_destroyed, MCP gets here (TestParity_YesEqualsConfirmed).
 		if job.Destroyed() {
 			if e := stackStorageError(job.SyncDurable(), s.projectBound); e != nil {
 				return errResult(e), true
@@ -3287,6 +3487,16 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				}
 			}
 		}
+		// Reverse teardown of what was created. A resource already gone is
+		// success: the delete tools answer already_deleted (D26), and on a
+		// server bound to its projects (H9) they keep NOT_FOUND, which reads
+		// the same here. The code (VM_NOT_FOUND, NOT_FOUND) is checked too: in the CLI the
+		// message is in the language of the CLI, and destroy of a VM already
+		// gone says "no VM … in project …; nothing was deleted" (live run 18.10:
+		// a second stack_destroy turned a destroyed job into destroy_failed).
+		// deleting: async deletions the cloud accepted but has not finished
+		// (status "deleting" with an operation): Postgres takes ~5 min, so the
+		// answer must not read as if it were gone already (release audit, L-37).
 		var deleted, deleting, failed []string
 		// Preserve previously recorded residual cleanup state across retries:
 		// a step is removed from CleanupPending / CleanupState only after it
@@ -3416,6 +3626,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				captureRetained()
 				msg := e.Error()
 				reason, _ := res["reason"].(string)
+				// The code decides; the text only for an answer without one: a
+				// 404 the service did not write is API_ERROR and names the 404
+				// in its message (D63).
 				gone := reason == clierrors.CodeVMNotFound || reason == clierrors.CodeNotFound
 				if reason == "" {
 					gone = strings.Contains(msg, "404") || strings.Contains(msg, "NOT_FOUND") ||
@@ -3512,6 +3725,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					// path): its output only says it was made.
 					ref = stringArg(st.Args, c.arg)
 				} else if s.argRefused(c.delete, dt.arg, ref) {
+					// Not of the form the delete takes (its schema, D36): a job
+					// saved before G13-14 holds "ok" for its SNAT gateway. Its
+					// name finds it; only confirmed absence counts as already gone.
 					lookup := &stackDeleteCheck{}
 					foundID, outcome, ambiguous := s.lookupStepID(context.WithValue(ctx, stackDeleteKey{}, lookup), st)
 					switch outcome {
@@ -3559,6 +3775,11 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				"create outcome is still unknown (the resource may appear later or cannot be uniquely identified); check the cloud and repeat stack_destroy",
 				"исход создания всё ещё неизвестен (ресурс может появиться позднее или не определяется однозначно); проверьте облако и повторите stack_destroy"))
 		}
+		// A job with a failed deletion, unresolved unknown-outcome create, or
+		// one the cloud is still deleting, still holds or may hold resources:
+		// "destroyed" would hide it from the duplicate warning of stack_plan
+		// and read as gone (axis 3 of CLAUDE.md §6, D96). Calling stack_destroy
+		// again retries; what is gone already counts as deleted.
 		job.Status = stack.TeardownStatus(deleting, cleanupPending)
 		job.Deleting = deleting
 		job.CleanupPending = cleanupPending
@@ -3597,6 +3818,8 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			out["deleting"] = deleting
 			out["note"] = i18n.T("Deletion accepted; the resources in 'deleting' are still being removed by the cloud (minutes; Postgres ~5 min). Check them with pg_list, k8s_list, lb_list and the like before reusing their names.",
 				"Удаление принято; ресурсы из deleting облако ещё удаляет (минуты; Postgres — около 5 мин). Прежде чем занимать их имена, проверьте их через evo pg list, evo k8s list, evo lb list и подобные.")
+			// The same call checks them again and finishes what waits for
+			// them — a VM's floating IP and record (D69).
 			stackDestroyNext(out, id)
 		} else if len(cleanupPending) > 0 {
 			out["note"] = i18n.T("Cleanup is still pending for the resources in 'cleanup_pending_steps' (such as retained or unverified floating IPs). Inspect the cloud and repeat stack_destroy to re-check.",
@@ -3609,6 +3832,11 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		}
 		appendDeleteMarkerInfo(out, job)
 		if len(failed) > 0 {
+			// Every error answer has a reason (docs/mcp.md «Ошибки»). This one
+			// is the reason the CLI has given the answer since it had none
+			// (toolError in internal/cli): NOT_FOUND when it says something
+			// was not found, else API_ERROR — the same code and exit code
+			// (spec.md REQ-8, TestParity_ErrorReasonEqualsTool).
 			out["reason"] = clierrors.CodeAPIError
 			if low := strings.ToLower(toJSON(out)); !vmDeletionUnverified && len(unresolved) == 0 && (strings.Contains(low, "not found") || strings.Contains(low, "не найден")) {
 				out["reason"] = clierrors.CodeNotFound
@@ -3616,6 +3844,8 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		}
 		return toJSON(out), len(failed) > 0
 	}
+	// Its resources were deleted by an earlier stack_destroy and none
+	// was still being deleted: nothing to ask about (D26, G130-31; D41).
 	if job.Destroyed() {
 		if !isDryRun(ctx) {
 			if e := stackStorageError(job.SyncDurable(), s.projectBound); e != nil {
@@ -3628,6 +3858,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		}
 		return answered(alreadyDestroyed(job), false), nil
 	}
+	// Deletions the cloud was still finishing: the question again, so
+	// that the CLI's --yes, which calls this preview first, gets to the
+	// confirmed call that re-checks them, as MCP does (cloud-e2e 1.3.1).
 	if job.DeletionsPending() {
 		res := make([]map[string]any, 0, len(job.Deleting)+len(job.CleanupPending))
 		for _, st := range job.Steps {

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -7,13 +8,16 @@ import (
 	"context"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 )
 
+// allowInternetArg is the person's word for a rule that opens a shared
+// group to the whole internet (D105): one argument for every tool the rule
+// applies to.
 const allowInternetArg = "allow_internet_on_shared_group"
 
 // allowInternetDesc describes allowInternetArg in the schema of each tool
@@ -67,6 +71,13 @@ func sgUseWords(group *provision.SecurityGroup, u sgrules.GroupUse) string {
 		u.Interfaces, len(u.VMs)+u.MoreVMs)
 }
 
+// internetOnSharedGroup is the one decision of D105 for a tool that adds
+// an ingress rule to an existing group: a source that is the internet
+// (sgrules.Internet), on a group that is shared (sgrules.Use), without the
+// person's word for it (allowInternetArg) is refused before the question.
+// what is the ports and the protocol in words. nil: the rule does not
+// apply, or the word was given — the preview then says «open to the
+// internet» and asks.
 func internetOnSharedGroup(group *provision.SecurityGroup, u sgrules.GroupUse, what, source string, allowed bool) error {
 	if allowed || !u.Shared || !sgrules.Internet(source) {
 		return nil
@@ -85,6 +96,12 @@ func portsWords(ports []string, proto string) string {
 	return strings.Join(ports, ",") + "/" + proto
 }
 
+// openOnlyToGroups says, in a preview or an answer of open_ports, the
+// ports a rule lets in only from another security group: they are not
+// open to cidr and open_ports adds no rule for them (owner's decision
+// 12.11: the access is not changed, the claim is). The way to open one is
+// sg_rule_create, after the person's word — the next step of an answer
+// (step), for the first of them.
 func openOnlyToGroups(out map[string]any, ports []sgrules.GroupOnlyPort, group *provision.SecurityGroup, proto, cidr string, step bool) {
 	if len(ports) == 0 {
 		return

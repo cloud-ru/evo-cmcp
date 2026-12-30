@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -9,10 +10,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/secret"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/secret"
 )
 
 // secretClient builds an authenticated Secret Management client.
@@ -95,6 +96,8 @@ func (s *Registry) planSecretCreate(ctx context.Context, args map[string]any) (*
 	if path == "" || value == "" {
 		return answered(usageT("'path' and 'value' are required", "нужны 'path' и 'value'"), true), nil
 	}
+	// The secret's name is the last part of the path: "folder/" names none
+	// (QA-15).
 	if err := plainName("secret", "name", path[strings.LastIndex(path, "/")+1:]); err != nil {
 		return nil, err
 	}
@@ -102,6 +105,9 @@ func (s *Registry) planSecretCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
+	// A secret is found by its path: the list's name of it. A path taken
+	// before the call is refused before the question (D49), so a lost
+	// answer's secret found by the path is the call's own.
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		items, err := cli.List(ctx)
 		for _, it := range items {
@@ -116,6 +122,9 @@ func (s *Registry) planSecretCreate(ctx context.Context, args map[string]any) (*
 	if ans, refused := nameFree(ctx, list, i18n.T("secret", "секрет"), path, "secret_get path"); refused {
 		return answered(ans, true), nil
 	}
+	// What is sent beside the value, named before the question: the key
+	// the secret is encrypted with and the description (FB150-5). The
+	// value never goes into a preview.
 	will := map[string]any{"path": path}
 	if d := stringArg(args, "description"); d != "" {
 		will["description"] = d
@@ -193,9 +202,29 @@ func (s *Registry) planSecretDelete(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	if _, err := cli.Get(ctx, path); err != nil {
+	// A secret that is not there is already deleted (D26).
+	secret, err := cli.Get(ctx, path)
+	if err != nil {
 		return answered(s.deleteFailed("secret_delete", path, err)), nil
 	}
+	if s.projectBound && (!deleteProjectMatches(ctx, secret, cli.ProjectID()) || secret["path"] != nil && secret["path"] != path) {
+		return nil, boundDeleteNotFound("secret_delete", path)
+	}
+	state, status := stringArg(secret, "state"), stringArg(secret, "status")
+	for _, value := range []string{state, status} {
+		if strings.EqualFold(strings.TrimSpace(value), "DESTROYED") {
+			return answered(s.alreadyDeletedStatus("secret_delete", "", path, value)), nil
+		}
+	}
+	// confirmed=true authorizes deleting the secret AND all its versions,
+	// so force defaults to true — otherwise the API 400s with "cannot
+	// delete the secret with active versions" and the agent has to discover
+	// the force flag by trial (it did, during a live teardown). An explicit
+	// force:false is honored for a versions-must-be-empty delete. One value
+	// for the preview and the DELETE (Астра, full audit 14.11, finding 04).
+	// What force means is the specification's (Secret Manager, DELETE
+	// /v2/secret/{path}, parameter force): without it a secret that other
+	// resources use or that has active versions is not deleted.
 	force := true
 	if v, ok := args["force"].(bool); ok {
 		force = v
@@ -206,12 +235,13 @@ func (s *Registry) planSecretDelete(ctx context.Context, args map[string]any) (*
 		preview["message"] = i18n.Tf("secret_delete PERMANENTLY deletes secret %q if it has no active versions and no resource uses it (force=false: otherwise the service refuses the delete, by its specification).",
 			"secret_delete БЕЗВОЗВРАТНО удаляет секрет %q, если у него нет активных версий и его не использует ни один ресурс (force=false: иначе сервис откажет в удалении — по его спецификации).", path)
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	p := &Plan{provenProject: projectField(secret), Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := cli.Delete(ctx, path, force); err != nil {
 			return s.deleteFailed("secret_delete", path, fmt.Errorf(i18n.T("delete secret: %w", "удаление секрета: %w"), err))
 		}
 		return toJSON(map[string]any{"status": "deleted", "path": path}), false
-	}}, nil
+	}}
+	return s.deleteWithState("secret_delete", path, p, state, status), nil
 }
 
 // secretID is the id of the secret a create answered ({"secret": {...}}).

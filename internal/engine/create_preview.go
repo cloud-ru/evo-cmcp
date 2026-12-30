@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -16,14 +17,14 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 )
 
 // Resources of a CreatePreview.
@@ -129,8 +130,9 @@ type CreatePreview struct {
 	TariffURL string `json:"tariff_url,omitempty"`
 	// PG is the size of a PostgreSQL cluster Price prices by its tariff;
 	// its values are in Params already.
-	PG    *pricing.PGSize `json:"-"`
-	Quota *QuotaCheck     `json:"quota,omitempty"`
+	PG *pricing.PGSize `json:"-"`
+	// Quota: the project's quotas were not checked, and why (D60).
+	Quota *QuotaCheck `json:"quota,omitempty"`
 	// NetworkCheck: what the preview found wrong with the VM's subnet and
 	// security group (CompletePreview).
 	NetworkCheck *NetworkCheck `json:"network_check,omitempty"`
@@ -186,6 +188,10 @@ func (p *CreatePreview) AddArgs(args map[string]any, skip ...string) {
 // tariffsBase is where the public Cloud.ru Evolution tariffs are.
 const tariffsBase = "https://cloud.ru/documents/tariffs/evolution/"
 
+// tariffs are the public tariffs of the resources a CreatePreview names
+// (TestTariffs_EveryResource keeps the list whole). A preview evo cannot
+// price links the tariff: «не оценивается: у evo нет тарифа» read as
+// «free» before a paid cluster was created (dogfood 1.2.1).
 var tariffs = map[string]string{
 	ResourceVM:          tariffsBase + "evolution-compute",
 	ResourceDisk:        tariffsBase + "evolution-compute",
@@ -213,7 +219,9 @@ var tariffs = map[string]string{
 	// Evolution publishes no tariff of an image, a secret or a VPC route
 	// (10.2026): the index of its tariffs, with noTariffLine; a
 	// stack's resources each go by their own.
-	ResourceImage:    tariffsBase + "index",
+	ResourceImage: tariffsBase + "index",
+	// The tariff line of a backup's storage is the probe Г-21's to find
+	// (release plan 1.9, wave В5): the index until it does.
 	ResourceBackup:   tariffsBase + "index",
 	ResourceSecret:   tariffsBase + "index",
 	ResourceVPCRoute: tariffsBase + "index",
@@ -289,6 +297,9 @@ func (p *CreatePreview) Price() {
 	if p.Resource == ResourceVM && p.VM != nil {
 		p.CostNote = "not estimated: flavor size unknown"
 	}
+	// A disk of no type the call or the source names: the platform picks
+	// it, and a price for a type evo does not know is a guess (§6, axis 4;
+	// A19-10, #2430).
 	if p.Resource == ResourceDisk && p.Disk != nil && p.Disk.Type == "" {
 		p.CostNote = "not estimated: the disk type is chosen by the platform"
 	}
@@ -340,6 +351,9 @@ func (p *CreatePreview) priceFromAPI(ctx context.Context, cloud provision.CloudA
 // back for long.
 const PreviewLookupTimeout = 20 * time.Second
 
+// networkCheckTimeout bounds the network check of the preview on its own,
+// after the price: a slow rules list must not leave the preview without a
+// price (ревью Fable, A7).
 const networkCheckTimeout = 5 * time.Second
 
 // CompletePreview fills what a tool's preview cannot know from the call and
@@ -429,6 +443,10 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 			}
 		}
 	}
+	// The refusals the reads find come together, in the order of the
+	// checks — the flavor (the call picks it first), the image, then the
+	// network — so the call names them all at once (clierrors.Refusals,
+	// dogfood 28.10).
 	cat := images.Catalog{Cloud: e.Cloud, ProjectID: p.ProjectID}
 	marketplace := false
 	var image *provision.ImageDetail
@@ -521,6 +539,11 @@ func (p *CreatePreview) addNetworkCheck(check *NetworkCheck) {
 	}
 }
 
+// pickedNetwork names in p the subnet and the security group the VM gets,
+// as provision picks them (checkNetwork): what evo picks itself, the
+// preview names before the question (axis 4; agent run of 1.7.0, №8) —
+// deploy's preview named both, provision's neither. The group is also
+// where the ports open (PortsGroup).
 func (p *CreatePreview) pickedNetwork(subnet *provision.Subnet, group *provision.SecurityGroup) {
 	if subnet != nil && (p.SubnetID == "" || p.SubnetID == subnet.ID) {
 		p.SubnetID, p.SubnetName = subnet.ID, subnet.Name
@@ -534,6 +557,8 @@ func (p *CreatePreview) pickedNetwork(subnet *provision.Subnet, group *provision
 	}
 }
 
+// FlavorOutOfZone is provision.FlavorOutOfZone for the zone of a preview
+// (D67): nil zone is no decision.
 func FlavorOutOfZone(f *provision.Flavor, zone *deployplan.RefSpec) error {
 	if zone == nil {
 		return nil
@@ -570,6 +595,11 @@ func PickVMFlavorIn(flavors []*provision.Flavor, want string, zone *deployplan.R
 	return id, nil
 }
 
+// addCatalogueLines says what the catalogue says of the VM's flavor and
+// image that the call does not check yet (D54 before the probes P35, P36;
+// FB15-2, FB15-5): the zones a VM of the flavor can be created in, and the
+// image's minimum vCPU and RAM. Only from the catalogue's fields: a flavor
+// that names no zones, an image without minimums add nothing.
 func (p *CreatePreview) addCatalogueLines(f *provision.Flavor, img *provision.ImageDetail) {
 	if f != nil {
 		if z := f.ZoneNames(); z != nil {
@@ -592,6 +622,12 @@ func (p *CreatePreview) addCatalogueLines(f *provision.Flavor, img *provision.Im
 	}
 }
 
+// imageDecided reports an image lookup the catalogue answered: no such
+// image (NOT_FOUND) or several of the name (USAGE). The call with the same
+// image would fail after the question, so the preview refuses before it
+// (D35). Any other error — the network, a 5xx, no right — decides nothing:
+// the preview goes on without the image's details, and the call itself
+// meets the error.
 func imageDecided(err error) bool {
 	var ce *clerrors.CLIError
 	return errors.As(err, &ce) && (ce.Code == clerrors.CodeNotFound || ce.Code == clerrors.CodeVMNotFound || ce.Code == clerrors.CodeUsage)
@@ -637,6 +673,9 @@ func PickVMFlavor(flavors []*provision.Flavor, want string) (string, error) {
 	return "", nil
 }
 
+// flavorNotFound is the refusal of a flavor the catalogue has not, one for
+// provision and deploy, before the question and after it: the catalogue
+// answered, so the call fails, as for an image (#470, D39).
 func flavorNotFound(ref string, flavors []*provision.Flavor) error {
 	names := make([]string, len(flavors))
 	for i, f := range flavors {
@@ -843,6 +882,12 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 	return confirm.Preview{Action: action, Summary: createSummary(p, zoneName), Lines: lines}
 }
 
+// createSummary is the heading of the preview, phrased as for deploy.
+// The names in it — of the resource, its zone, its flavor — go through
+// PreviewText, as the lines of the preview do: the heading is printed as it
+// is, in the question and in «Confirmed: …» of --yes, and the zone and the
+// flavor are the cloud's words (#2035; the invariant
+// TestHumanOutput_CloudTextIsClean).
 func createSummary(p CreatePreview, zone string) string {
 	p.Name = PreviewText(p.Name)
 	inZone := ""
@@ -1263,6 +1308,22 @@ func namedParams(params []PreviewParam) []PreviewParam {
 	return out
 }
 
+// PreviewText is a text value as a person reads it in a preview — a
+// dry run and the question of consent alike: as it is, unless it holds a
+// control or format character (a line break, a carriage return, a
+// terminal's escape, a bidi override), then quoted with them escaped. A
+// value the caller gave (a description, Decl.EchoedArgs) or the cloud
+// gave then cannot start a line that reads as evo's or move the terminal
+// (Astra, #1848). A line or paragraph separator breaks a line as a line
+// break does, and bytes that are no UTF-8 are not what the person reads:
+// they are escaped as well («Риск», conclusion 234). Such bytes reach a
+// preview mostly as U+FFFD already — the answer of a tool is JSON, and so
+// is the request — and the replacement character reads as text: it is
+// escaped too, so the person sees that the value is not the one typed
+// (Astra, #1848 after #1882). The one point for every value a human preview prints:
+// the parameters of a preview (paramValue) and the fields of an answer
+// beside its message (the CLI). The data of the answer and the request
+// keep the value as given.
 func PreviewText(s string) string {
 	if !utf8.ValidString(s) {
 		return quotePreview(s)
@@ -1340,6 +1401,9 @@ func notCheckedLine(v any) string {
 	return previewLabel("not checked", "не проверено") + strings.Join(words, "; ")
 }
 
+// paramValue is a value of a preview as a person reads it: the whole of
+// it — a string, a key of a map, a list — through PreviewText («Риск»,
+// conclusion 234).
 func paramValue(v any) string { return PreviewText(paramText(v)) }
 
 // paramText is a value of a preview in words, as it is.

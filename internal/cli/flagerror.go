@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -9,9 +10,14 @@ import (
 
 	"github.com/spf13/pflag"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// flagParseError is a refusal of the command line's flags worded by evo:
+// it names a flag evo knows and the place of the argument, never the text
+// a person typed — a value, or what pflag took for a flag's name, may be a
+// secret given in the wrong place (#2343, as #2333 and #2341 for
+// arguments).
 type flagParseError struct{ msg string }
 
 func (e *flagParseError) Error() string { return e.msg }

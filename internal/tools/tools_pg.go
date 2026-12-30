@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,16 +14,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/postgresql"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/postgresql"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // specMenuCap caps how many specifications the need_specification menu returns.
@@ -181,6 +182,8 @@ func (s *Registry) handlePgList(ctx context.Context, args map[string]any) (strin
 }
 
 func (s *Registry) handlePgGet(ctx context.Context, args map[string]any) (string, bool) {
+	// id or its alias cluster_id, as the pg_* sub-resource tools name it;
+	// both and different is USAGE (QA-1).
 	id, err := aliasArg(args, "id", "cluster_id")
 	if err != nil {
 		return errResult(err), true
@@ -200,6 +203,11 @@ func (s *Registry) handlePgGet(ctx context.Context, args map[string]any) (string
 	return toJSON(m), false
 }
 
+// pgAccess is what evo knows of the access to a PostgreSQL cluster (Ц-21,
+// Ц-24; CLAUDE.md §6, axis 4): CreateClusterRequest of the specification
+// takes subnet_ids and no parameter of access. Facts of the call only:
+// where the cluster is reachable from is the platform's behaviour, a probe
+// of cloud-e2e (DB-5), not the specification's.
 func pgAccess() string {
 	return i18n.T("placed in the subnets of subnet_ids; the PostgreSQL API takes no public-access parameter; evo sets up none",
 		"размещён в подсетях subnet_ids; API PostgreSQL не принимает параметра публичного доступа; evo его не настраивает")
@@ -320,6 +328,11 @@ func findSpec(specs []map[string]any, specID string, cpu, ram int) map[string]an
 	return nil
 }
 
+// pgMaxHosts is the most nodes a cluster of this specification takes: its
+// max_hosts, else by deployment_mode as the API documents instances
+// (openapi postgresql: "1-2 узла для standard, 1-3 узла для business").
+// pg_create instances=5 on a standard spec went through to the preview
+// (release audit, L-31). 0: not known, not checked.
 func pgMaxHosts(spec map[string]any) int {
 	if n := int(toF(spec["max_hosts"])); n > 0 {
 		return n
@@ -520,6 +533,8 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 	if z := placement.Zone; z != nil {
 		willCreate["zone"] = firstNonEmptyStr(z.Name, z.ID)
 	}
+	// What is kept and how long is billed (FB15-32): the schedule and the
+	// retention evo sends, defaults included.
 	if backupSpec != nil {
 		willCreate["backup_schedule"] = backupSpec["schedule"]
 		willCreate["backup_retention_days"] = backupSpec["retention_policy_days"]
@@ -542,7 +557,7 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 		preview["preview"] = p
 		return preview, nil
 	}
-	return &Plan{Preview: preview, PreviewOf: previewOf, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), Preview: preview, PreviewOf: previewOf, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{
 			"name":             name,
 			"project_id":       cli.ProjectID(),
@@ -574,7 +589,7 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). %s — до done=true; затем evo pg list или evo pg get — до статуса READY.", cliOpHintRU("pg", op.ID))),
 		}
 		if op.ResourceID != "" {
-			out["cluster_id"] = op.ResourceID
+			out["cluster_id"] = op.ResourceID // release audit re-run, N-07
 		} else {
 			out["note"] = i18n.T("Cluster creation is async (~minutes). Poll pg_operation(operation_id) until done=true; pg_list shows the cluster's id by its name, then pg_get for status READY.",
 				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). %s — до done=true; id кластера по имени покажет evo pg list, затем evo pg get <id> — до статуса READY.", cliOpHintRU("pg", op.ID)))
@@ -585,6 +600,7 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 }
 
 func (s *Registry) planPgDelete(ctx context.Context, args map[string]any) (*Plan, error) {
+	// Both and different deleted the cluster of id (QA-1).
 	id, err := aliasArg(args, "id", "cluster_id")
 	if err != nil {
 		return nil, err
@@ -663,6 +679,9 @@ func (s *Registry) handlePgDatabases(ctx context.Context, args map[string]any) (
 	return toJSON(map[string]any{"databases": items}), false
 }
 
+// planPgDbCreate plans pg_db_create. A name the cluster has is refused
+// before the question (D109, pgTakenBeforeQuestion); a call without a key
+// still asks first, as it did — its client is built in the execution.
 func (s *Registry) planPgDbCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	cid := stringArg(args, "cluster_id")
 	name := stringArg(args, "name")
@@ -705,6 +724,27 @@ func (s *Registry) planPgDbCreate(ctx context.Context, args map[string]any) (*Pl
 	}}, nil
 }
 
+// A missing parent is NOT_FOUND, but a readable ERASED cluster proves the
+// child is gone (D26). Decide on the parent before listing any children.
+func (s *Registry) pgChildDeleteCheck(ctx context.Context, cli *postgresql.Client, tool, cid, name string) (string, *Plan, error) {
+	cluster, err := cli.GetCluster(ctx, cid)
+	if err != nil {
+		return "", nil, err
+	}
+	if s.projectBound && (!projectscope.SameExactID(stringArg(cluster, "id"), cid) || !deleteProjectMatches(ctx, cluster, cli.ProjectID())) {
+		return "", nil, notInProject(kindPG, cid)
+	}
+	status := stringArg(cluster, "status")
+	if statusGone(status) {
+		return "", answered(s.alreadyDeletedStatus(tool, "", name, status)), nil
+	}
+	target := map[string]any{"id": cid, "name": stringArg(cluster, "name"), "status": status}
+	if refused := passingRefusal(cid, cid, status, target); refused != nil {
+		return "", refused, nil
+	}
+	return projectField(cluster), alreadyDeleting(cid, status, target), nil
+}
+
 func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	cid := stringArg(args, "cluster_id")
 	name := stringArg(args, "name")
@@ -715,8 +755,9 @@ func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
-	if _, err := cli.GetCluster(ctx, cid); err != nil {
-		return nil, err
+	project, early, err := s.pgChildDeleteCheck(ctx, cli, "pg_db_delete", cid, name)
+	if err != nil || early != nil {
+		return early, err
 	}
 	items, err := cli.ListDatabases(ctx, cid)
 	if err != nil {
@@ -728,7 +769,7 @@ func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Pl
 	}
 	preview := map[string]any{"message": i18n.Tf("pg_db_delete PERMANENTLY drops database %q in cluster %s.",
 		"pg_db_delete БЕЗВОЗВРАТНО удаляет базу данных %q в кластере %s.", name, cid)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := cli.DeleteDatabase(ctx, cid, name); err != nil {
 			return s.deleteFailed("pg_db_delete", name, fmt.Errorf(i18n.T("delete database: %w", "удаление базы: %w"), err))
 		}
@@ -787,6 +828,14 @@ func (s *Registry) planPgUserCreate(ctx context.Context, args map[string]any) (*
 			err = noReceipt(err, i18n.Tf("The user may have been made: pg_users cluster_id=%s shows it — read it before any repeat.",
 				"Пользователь мог быть создан: его покажет evo pg users %s — прочитайте до любого повтора.", cid))
 			err = fmt.Errorf(i18n.T("create user: %w", "создание пользователя: %w"), err)
+			// A user confirmed by the list below takes precedence over this hint.
+			var refusal *clierrors.CloudError
+			if errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest {
+				hint := i18n.T(
+					"Do not repeat the same call unchanged. Check the username and make sure the cluster is READY. Verify that the password is encoded in UTF-8 and meets the platform requirements.",
+					"Не повторяйте тот же вызов без изменений. Проверьте имя пользователя и убедитесь, что кластер в статусе READY. Проверьте, что пароль в кодировке UTF-8 и соответствует требованиям платформы.")
+				err = clierrors.Wrap(clierrors.CodeAPIError, err.Error(), hint, err)
+			}
 			return errResult(pgCreateOfExisting(ctx, pgUser, name, users, err)), true
 		}
 		// Never echo the password back.
@@ -815,12 +864,34 @@ var pgUser = pgNamed{
 	keepRU: "Не удаляйте его и не создавайте заново: это сменит пароль, и приложения, которые им пользуются, перестанут подключаться",
 }
 
+// pgDatabase: a database deleted and created anew is an empty one — the
+// way on an agent finds by itself after «already exists» destroys the
+// data (release plan 1.9, «Повтор у выпущенных инструментов»).
 var pgDatabase = pgNamed{
 	what: "Database", whatRU: "База данных", itRU: "её",
 	keep:   "Do not delete it and create it again: a delete destroys its data",
 	keepRU: "Не удаляйте её и не создавайте заново: удаление уничтожит её данные",
 }
 
+// pgCreateOfExisting is the failure err of a create of the thing named
+// name, said in full when the cluster has it: the platform's text alone
+// leaves an agent to find the way on by itself, and the one it finds —
+// delete and create anew — breaks what uses the thing (release plan 1.9,
+// «Повтор у выпущенных инструментов»; conclusions 120 and 121 of «Риск»).
+// list reads the things of the cluster. The reason and the exit code are
+// those of err.
+//
+// What the answer says of this call depends on what err is. A refusal of
+// the platform (4xx) made nothing: the thing was there before. A lost
+// answer, a timeout — a 408 is one, the request may have reached the
+// service — or a 5xx is an outcome evo does not know: the create may have
+// reached the cluster, and the thing in the list may be this call's own;
+// the answer says so and does not claim nothing was created.
+//
+// A cluster whose things are not read, or that has none of the name,
+// leaves err as it is: evo says «exists» only of what it read. How the
+// platform refuses a taken name is in no specification, so the rule reads
+// the list, not the refusal.
 func pgCreateOfExisting(ctx context.Context, k pgNamed, name string, list func(context.Context) ([]map[string]any, error), err error) error {
 	items, lerr := list(ctx)
 	if lerr != nil {
@@ -857,6 +928,11 @@ type pgLister interface {
 	ListUsers(ctx context.Context, clusterID string) ([]map[string]any, error)
 }
 
+// pgTakenBeforeQuestion is the refusal, before the question, of a create of
+// a name the cluster has (D109; «Риск», 191, У1): the call would be refused
+// after the consent all the same (pgNameTaken in the execution, which
+// stays for a name made between the question and the consent). A client
+// not built, or a list not read, leaves the question as it was: nil.
 func (s *Registry) pgTakenBeforeQuestion(ctx context.Context, k pgNamed, name, cluster string, list func(pgLister) func(context.Context) ([]map[string]any, error)) *Plan {
 	cli, err := s.pgClient(ctx)
 	if err != nil {
@@ -868,6 +944,16 @@ func (s *Registry) pgTakenBeforeQuestion(ctx context.Context, k pgNamed, name, c
 	return nil
 }
 
+// pgNameTaken refuses a create of the thing named name when the cluster
+// has it before the request is sent. The answer of these creates names
+// nothing (no id), so a call repeated after a lost answer cannot be told
+// from another by what it gets back: a platform that took a second create
+// of the name would make a second one — for a user, with the password sent
+// again — on one consent (release plan 1.9, «Повтор pg_db_create и
+// pg_user_create после потерянного ответа»). The answer is the one a
+// refusal of the platform gets from pgCreateOfExisting — API_ERROR, the
+// same hint — so a repeat answers as it did. A list that is not read
+// leaves the create to the platform, as before.
 func pgNameTaken(ctx context.Context, k pgNamed, name, cluster string, list func(context.Context) ([]map[string]any, error)) error {
 	items, err := list(ctx)
 	if err != nil || !slices.ContainsFunc(items, func(m map[string]any) bool { return m["name"] == name }) {
@@ -879,12 +965,25 @@ func pgNameTaken(ctx context.Context, k pgNamed, name, cluster string, list func
 		k.existsHint(q))
 }
 
+// pgPasswordSpecials is the one rule of the password of a PostgreSQL user
+// evo checks (D84): at least one special character of this set. Source:
+// the 400 of Managed PostgreSQL to pg_user_create, «validate password: at
+// least one special character from !$%&()*+-,./:;<>=?@[\]^_{|}# is
+// required», agent run of 1.7.0, 2 of 2 (04–05.11.2026); the rule is in no
+// specification — discrepancy DB-9 of the registry. Only what was observed — no length, no other rule
+// («Риск», R-9); the backslash of «[\]» counts too, so evo refuses no
+// password the platform takes. A rule evo does not check stays the
+// platform's 400, API_ERROR, as before.
 const pgPasswordSpecials = `!$%&()*+-,./:;<>=?@[\]^_{|}#`
 
-// pgPasswordRule refuses, before the preview and the question, a password
-// without a character of pgPasswordSpecials: USAGE with the rule and its
-// source, never the password itself (У-4).
+// pgPasswordRule checks the encoding and special character before the
+// preview and the question, without echoing the password.
 func pgPasswordRule(password string) error {
+	if !utf8.ValidString(password) || strings.IndexByte(password, 0) >= 0 {
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("password must be UTF-8 without NUL bytes", "Пароль должен быть в кодировке UTF-8 без нулевых байтов"),
+			i18n.T("Check the password encoding and remove any NUL bytes.", "Проверьте кодировку пароля и удалите нулевые байты."))
+	}
 	if strings.ContainsAny(password, pgPasswordSpecials) {
 		return nil
 	}
@@ -905,8 +1004,9 @@ func (s *Registry) planPgUserDelete(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	if _, err := cli.GetCluster(ctx, cid); err != nil {
-		return nil, err
+	project, early, err := s.pgChildDeleteCheck(ctx, cli, "pg_user_delete", cid, name)
+	if err != nil || early != nil {
+		return early, err
 	}
 	items, err := cli.ListUsers(ctx, cid)
 	if err != nil {
@@ -918,7 +1018,7 @@ func (s *Registry) planPgUserDelete(ctx context.Context, args map[string]any) (*
 	}
 	preview := map[string]any{"message": i18n.Tf("pg_user_delete PERMANENTLY deletes user %q in cluster %s.",
 		"pg_user_delete БЕЗВОЗВРАТНО удаляет пользователя %q в кластере %s.", name, cid)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := cli.DeleteUser(ctx, cid, name); err != nil {
 			return s.deleteFailed("pg_user_delete", name, fmt.Errorf(i18n.T("delete user: %w", "удаление пользователя: %w"), err))
 		}
@@ -1027,6 +1127,9 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 			return toJSON(out), false
 		}
 		if opID, ok := validCloudUUID(validOpID); ok {
+			// The read of the operation knows only its id and reads no backup:
+			// the note names the read after it ends (#1816; a convention of the
+			// step after an operation — the backlog of 1.10).
 			out := map[string]any{"status": "backing_up", "operation_id": opID,
 				"note": i18n.T(fmt.Sprintf("Async — poll pg_operation(operation_id). The read of the operation does not read a backup: once it is done, pg_backups cluster_id=%s names the backup and its state.", cid),
 					fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(opID), cid))}
@@ -1102,25 +1205,36 @@ func (s *Registry) pgQuota(ctx context.Context, project string, size *pricing.PG
 	}
 	ctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
 	defer cancel()
-	text, failed := s.handleOrgQuotas(ctx, map[string]any{"project_id": project})
-	var result struct {
-		Status string
-		Rows   []pgQuotaRow `json:"quota_usages"`
-	}
-	decoder := json.NewDecoder(strings.NewReader(text))
-	decoder.UseNumber()
-	if failed || decoder.Decode(&result) != nil {
-		return &engine.QuotaCheck{Reason: engine.QuotaNotRead, Note: i18n.T("Quota not checked: could not read project quotas.", "Квота не проверена: не удалось прочитать квоты проекта.")}
-	}
-	if result.Status == "unavailable" {
+	usages, err := s.readOrgQuotas(ctx, project)
+	if errors.Is(err, engine.ErrQuotasForbidden) {
 		return &engine.QuotaCheck{Reason: engine.QuotaProjectKey, Note: i18n.T("Quota not checked: this key cannot read project quotas.", "Квота не проверена: у ключа нет доступа к квотам проекта.")}
 	}
-	return pgQuotaResult(result.Rows, size)
+	if err != nil {
+		return &engine.QuotaCheck{Reason: engine.QuotaNotRead, Note: i18n.T("Quota not checked: could not read project quotas.", "Квота не проверена: не удалось прочитать квоты проекта.")}
+	}
+	rows := make([]pgQuotaRow, 0, len(usages))
+	for _, u := range usages {
+		rows = append(rows, pgQuotaRow{
+			Product: stringArg(u, "product"), Name: stringArg(u, "name"), Unit: stringArg(u, "unit"),
+			Limit: u["limit"], Usage: u["usage"],
+		})
+	}
+	return pgQuotaResult(rows, size)
 }
 
 type pgQuotaRow struct {
 	Product, Name, Unit string
 	Limit, Usage        any
+}
+
+// Quota amounts may be decimal strings or JSON numbers. Keep large integers
+// in decimal notation and reject fractional amounts without rounding.
+func pgQuotaAmount(value any) (int64, error) {
+	text, _ := value.(string)
+	if n, ok := value.(float64); ok {
+		text = strconv.FormatFloat(n, 'f', -1, 64)
+	}
+	return strconv.ParseInt(text, 10, 64)
 }
 
 // The catalogue supplies the display names and units for the opaque resource codes.
@@ -1173,8 +1287,8 @@ func pgQuotaResult(rows []pgQuotaRow, size *pricing.PGSize) *engine.QuotaCheck {
 			continue
 		}
 		row := match[0]
-		limit, le := strconv.ParseInt(fmt.Sprint(row.Limit), 10, 64)
-		usage, ue := strconv.ParseInt(fmt.Sprint(row.Usage), 10, 64)
+		limit, le := pgQuotaAmount(row.Limit)
+		usage, ue := pgQuotaAmount(row.Usage)
 		unit := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(row.Unit)), ".")
 		if le != nil || ue != nil || limit < 0 || usage < 0 || !slices.Contains(need.units, unit) {
 			missing = append(missing, need.label)

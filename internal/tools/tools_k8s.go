@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -15,12 +16,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/mk8s"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/mk8s"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // k8sClientAndEngine returns the call's pinned mk8s client, engine, project ID
@@ -177,6 +178,7 @@ func (s *Registry) handleK8sOptions(ctx context.Context, args map[string]any) (s
 	for _, f := range pc.Flavors {
 		if f.GPU == 0 {
 			row := map[string]any{"flavor_id": f.FlavorID, "name": f.Name, "cpu": f.CPU, "ram": f.RAM}
+			// Only what the catalogue sent (D54, FB15-40).
 			if f.Purpose != "" {
 				row["purpose"] = f.Purpose
 			}
@@ -228,38 +230,69 @@ func (p k8sPlan) resolved() map[string]any {
 	return out
 }
 
-func pickK8sFlavor(flavors []mk8s.Flavor, want string, cpu, ram int) (mk8s.Flavor, error) {
-	hint := i18n.T("k8s_options lists the flavors.", "Конфигурации — в выводе evo k8s options.")
-	if want != "" {
-		for _, f := range flavors {
+type k8sFlavorPurpose string
+
+const (
+	k8sControlPlane k8sFlavorPurpose = "CONTROLPLANE"
+	k8sDataPlane    k8sFlavorPurpose = "DATAPLANE"
+)
+
+// Older catalogues omit purpose. When present, only the requested role
+// qualifies, in either the short or the full API enum spelling.
+func (p k8sFlavorPurpose) matches(purpose string) bool {
+	return purpose == "" || strings.EqualFold(purpose, string(p)) || strings.EqualFold(purpose, "FLAVOR_PURPOSE_"+string(p))
+}
+
+// pickK8sFlavor resolves both masters and workers (D29). Names can repeat
+// across purposes with different IDs. An explicit name overrides the size
+// constraints, but never the purpose or GPU restrictions.
+func pickK8sFlavor(flavors []mk8s.Flavor, purpose k8sFlavorPurpose, want string, cpu, ram int) (mk8s.Flavor, error) {
+	var best *mk8s.Flavor
+	var named, gpu bool
+	for i := range flavors {
+		f := &flavors[i]
+		if want != "" {
 			if f.Name != want {
 				continue
 			}
-			if f.GPU != 0 {
-				return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-					i18n.Tf("flavor %q has a GPU: evo runs no masters or nodes on a GPU flavor", "у конфигурации %q есть GPU: evo не ставит на GPU мастера и узлы", want), hint)
-			}
-			return f, nil
-		}
-		return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("flavor %q is not in the catalogue of Managed Kubernetes", "конфигурации %q нет в каталоге Managed Kubernetes", want), hint)
-	}
-	var best *mk8s.Flavor
-	for i := range flavors {
-		f := &flavors[i]
-		if f.GPU != 0 || f.CPU < cpu || f.RAM < ram {
+			named = true
+		} else if f.CPU < cpu || f.RAM < ram {
 			continue
 		}
+		if !purpose.matches(f.Purpose) {
+			continue
+		}
+		if f.GPU != 0 {
+			gpu = true
+			continue
+		}
+		// D27: choose the smallest fit, breaking ties by name and ID.
 		if best == nil || cmp.Or(cmp.Compare(f.CPU, best.CPU), cmp.Compare(f.RAM, best.RAM),
 			provision.CompareByNameID(f.Name, f.FlavorID, best.Name, best.FlavorID)) < 0 {
 			best = f
 		}
 	}
-	if best == nil {
-		return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-			i18n.T("no k8s flavor without a GPU matches the requested cpu and ram_gb", "нет конфигурации k8s без GPU для запрошенных cpu и ram_gb"), hint)
+	if best != nil {
+		return *best, nil
 	}
-	return *best, nil
+
+	hint := i18n.T("k8s_options lists the flavors.", "Конфигурации — в выводе evo k8s options.")
+	role := i18n.T("the control plane", "мастер-узлов")
+	if purpose == k8sDataPlane {
+		role = i18n.T("worker nodes", "рабочих узлов")
+	}
+	var msg string
+	switch {
+	case want == "":
+		msg = i18n.Tf("no k8s flavor without a GPU for %s matches the requested cpu and ram_gb", "нет конфигурации k8s без GPU для %s с запрошенными cpu и ram_gb", role)
+	case !named:
+		msg = i18n.Tf("flavor %q is not in the catalogue of Managed Kubernetes", "конфигурации %q нет в каталоге Managed Kubernetes", want)
+	case gpu:
+		msg = i18n.Tf("flavor %q has a GPU: evo runs no masters or nodes on a GPU flavor", "у конфигурации %q есть GPU: evo не ставит на GPU мастера и узлы", want)
+	default:
+		msg = i18n.Tf("flavor %q is not available for %s", "конфигурация %q недоступна для %s", want, role)
+	}
+	return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage, msg, hint)
 }
 
 // resolveK8sPlan resolves the create parameters (version, flavor, zone,
@@ -275,6 +308,8 @@ func (s *Registry) resolveK8sPlan(ctx context.Context, args map[string]any) (k8s
 		return k8sPlan{}, err
 	}
 
+	// Version: explicit (one of a channel's, D54), else newest STABLE,
+	// else first available.
 	version := stringArg(args, "version")
 	var channelVersions []string
 	for _, ch := range pc.Channels {
@@ -300,7 +335,7 @@ func (s *Registry) resolveK8sPlan(ctx context.Context, args map[string]any) (k8s
 		}
 	}
 
-	flavor, err := pickK8sFlavor(pc.Flavors, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
+	flavor, err := pickK8sFlavor(pc.Flavors, k8sControlPlane, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
 	if err != nil {
 		return k8sPlan{}, err
 	}
@@ -342,7 +377,10 @@ func (s *Registry) resolveK8sPlan(ctx context.Context, args map[string]any) (k8s
 		ControlPlaneConfiguration: mk8s.ControlPlaneConfiguration{
 			Version:             version,
 			SizingConfiguration: mk8s.SizingConfiguration{MasterCount: masterCount, FlavorID: flavor.FlavorID},
-			Zones:               []string{zone.mk8sID},
+			// Without zones the API puts the masters in its default zone
+			// (ru.AZ-2), away from the VIP subnet of another zone: the
+			// cluster's nodes stay NotReady (release audit, L-08).
+			Zones: []string{zone.mk8sID},
 		},
 		NetworkConfiguration:  mk8s.NetworkConfiguration{PrivateVipSubnetID: subnetID, KubeApiInternet: kubeApiInternet},
 		IdentityConfiguration: mk8s.IdentityConfiguration{ClusterSaID: clusterSaID},
@@ -372,6 +410,8 @@ func (s *Registry) handleK8sPlan(ctx context.Context, args map[string]any) (stri
 		"cluster_sa_id":     req.IdentityConfiguration.ClusterSaID,
 		"kube_api_internet": req.NetworkConfiguration.KubeApiInternet,
 		"warnings":          plan.warnings,
+		// The Russian note is the CLI's (MCP speaks English, D6): the
+		// commands of evo, not the tools (dogfood №4).
 		"note": i18n.T("Read-only plan. On the user's approval call k8s_create with the same args. Cluster creation is async (5-10 min per the docs, 7-12 seen live); poll k8s_get. Add workers with k8s_add_nodepool.",
 			"План только для чтения: кластер не создан. Создать — evo k8s create с теми же флагами (без терминала — с --yes). Кластер создаётся асинхронно: 5–10 мин по документации, вживую 7–12; статус — evo k8s get <ID кластера>. Рабочие узлы — evo k8s add-nodepool <ID кластера>."),
 	}), false
@@ -382,6 +422,8 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 	if err := k8sArgsError(args); err != nil {
 		return nil, err
 	}
+	// A second cluster of the same name is a second bill: refused before
+	// the consent, as every other create (DECISIONS D21).
 	name := k8sClusterNameArg(args)
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {
@@ -402,12 +444,15 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 	if id, st, ok := takenName(listed, name); ok {
 		return answered(nameTakenResult(i18n.T("Kubernetes cluster", "кластер Kubernetes"), name, id, st, "k8s_get cluster_id="+quoteCloud(id))), nil
 	}
+	// The plan before the consent: the preview names the cluster that is
+	// made — the masters' flavor, version, zone, VIP subnet — and a plan
+	// that cannot be resolved is refused before the question (D29,
+	// FB123-5).
 	plan, err := s.resolveK8sPlan(ctx, args)
 	if err != nil {
 		return nil, err
 	}
-	// The preview is built for the question only: its price is a request
-	// a consented call does not make.
+	// Resolve the price for the initial preview and its consent check.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, nil, k8sPreview(engine.ResourceK8sCluster, name, args, plan.resolved()))
 		if err != nil {
@@ -419,7 +464,7 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: plan.req.ProjectID, createRequest: plan.req, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := plan.req
 		op, err := cli.CreateCluster(ctx, req)
 		if err != nil || op.ID == "" {
@@ -449,60 +494,76 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 	}}, nil
 }
 
-// handleK8sKubeconfig returns the kubeconfig for a cluster.
-func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any) (string, bool) {
+func kubeconfigNeedsConsent(args map[string]any) bool { return BoolArg(args, "embed_token", true) }
+
+func (s *Registry) planK8sKubeconfig(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "cluster_id")
 	if id == "" {
-		return usageT("cluster_id is required", "нужен cluster_id"), true
+		return nil, usageErr("cluster_id is required", "нужен cluster_id")
 	}
-	network := stringArg(args, "network") // NETWORK_TYPE_PUBLIC | NETWORK_TYPE_PRIVATE
+	network := stringArg(args, "network")
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {
-		return errResult(err), true
+		return nil, err
 	}
-	cfg, err := cli.GetKubeConfig(ctx, id, network)
-	if err != nil {
-		return errResult(err), true
+	embed := kubeconfigNeedsConsent(args)
+	preview := map[string]any{
+		"cluster_id": id,
+		"reason":     clierrors.CodeConfirmationRequired,
+		"message": i18n.T("evo will request a service account OIDC token and embed it in the returned kubeconfig. The output contains a secret. Do not share it.",
+			"evo получит OIDC-токен сервисного аккаунта и встроит его в kubeconfig. В выводе будет секрет. Не передавайте его другим."),
 	}
-	// The API returns base64; decode for convenience.
-	plain := cfg
-	if b, e := base64.StdEncoding.DecodeString(cfg); e == nil && len(b) > 0 {
-		plain = string(b)
+	var project string
+	if embed {
+		cluster, err := cli.GetCluster(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		project = firstNonEmptyStr(stringArg(cluster, "projectId"), stringArg(cluster, "project_id"))
+		preview["network"] = firstNonEmptyStr(network, "public")
+		preview["target"] = map[string]any{"id": id, "name": stringArg(cluster, "name")}
 	}
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+		cfg, err := cli.GetKubeConfig(ctx, id, network)
+		if err != nil {
+			return errResult(err), true
+		}
+		// The API returns base64; decode for convenience.
+		plain := cfg
+		if b, e := base64.StdEncoding.DecodeString(cfg); e == nil && len(b) > 0 {
+			plain = string(b)
+		}
 
-	// By default embed a static bearer token so the kubeconfig works with a
-	// plain kubectl/helm. The raw Cloud.ru kubeconfig authenticates via a
-	// `cloudlogin` exec-plugin that is NOT installed by default → kubectl fails
-	// "executable cloudlogin not found". embed_token=false returns the raw one.
-	embed := true
-	if v, ok := args["embed_token"].(bool); ok {
-		embed = v
-	}
-	if !embed {
-		return toJSON(map[string]any{"kubeconfig": mk8s.SanitizeKubeconfig(plain), "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
-	}
-	keyID, secret := s.accessKey(ctx)
-	if keyID == "" || secret == "" {
+		// By default embed a static bearer token so the kubeconfig works with a
+		// plain kubectl/helm. The raw Cloud.ru kubeconfig authenticates via a
+		// `cloudlogin` exec-plugin that is NOT installed by default → kubectl fails
+		// "executable cloudlogin not found". embed_token=false returns the raw one.
+		if !embed {
+			return toJSON(map[string]any{"kubeconfig": mk8s.SanitizeKubeconfig(plain), "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
+		}
+		keyID, secret := s.accessKey(ctx)
+		if keyID == "" || secret == "" {
+			return toJSON(map[string]any{
+				"kubeconfig": mk8s.SanitizeKubeconfig(plain),
+				"warning": i18n.T("embed_token requested but no Cloud.ru access key is configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — returned the raw kubeconfig, which needs the 'cloudlogin' exec plugin.",
+					"embed_token запрошен, но ключ доступа Cloud.ru не настроен (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET) — возвращён исходный kubeconfig, которому нужен плагин cloudlogin."),
+			}), false
+		}
+		tok, e := mk8s.FetchOIDCToken(ctx, mk8s.OIDCURLFromKubeconfig(plain), keyID, secret)
+		if e != nil {
+			return errResult(fmt.Errorf(i18n.T("embed_token: OIDC token exchange failed: %w", "embed_token: не удалось получить токен OIDC: %w"), e)), true
+		}
+		embedded, e := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
+		if e != nil {
+			return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
+		}
 		return toJSON(map[string]any{
-			"kubeconfig": mk8s.SanitizeKubeconfig(plain),
-			"warning": i18n.T("embed_token requested but no Cloud.ru access key is configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — returned the raw kubeconfig, which needs the 'cloudlogin' exec plugin.",
-				"embed_token запрошен, но ключ доступа Cloud.ru не настроен (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET) — возвращён исходный kubeconfig, которому нужен плагин cloudlogin."),
+			"kubeconfig": embedded,
+			"auth":       i18n.T("embedded bearer token (no cloudlogin needed)", "встроенный bearer-токен (cloudlogin не нужен)"),
+			"note": i18n.T("Token TTL ~1h — re-fetch the kubeconfig if kubectl starts returning 401.",
+				"Токен действует около часа — получите kubeconfig заново, если kubectl начнёт отвечать 401."),
 		}), false
-	}
-	tok, e := mk8s.FetchOIDCToken(ctx, mk8s.OIDCURLFromKubeconfig(plain), keyID, secret)
-	if e != nil {
-		return errResult(fmt.Errorf(i18n.T("embed_token: OIDC token exchange failed: %w", "embed_token: не удалось получить токен OIDC: %w"), e)), true
-	}
-	embedded, e := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
-	if e != nil {
-		return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
-	}
-	return toJSON(map[string]any{
-		"kubeconfig": embedded,
-		"auth":       i18n.T("embedded bearer token (no cloudlogin needed)", "встроенный bearer-токен (cloudlogin не нужен)"),
-		"note": i18n.T("Token TTL ~1h — re-fetch the kubeconfig if kubectl starts returning 401.",
-			"Токен действует около часа — получите kubeconfig заново, если kubectl начнёт отвечать 401."),
-	}), false
+	}}, nil
 }
 
 // planK8sDelete plans the delete of a cluster (gate.go). Async.
@@ -568,6 +629,9 @@ func (s *Registry) handleK8sOperation(ctx context.Context, args map[string]any) 
 	return text, isErr
 }
 
+// handleK8sNodePools lists node pools of a cluster. The API has no list
+// across clusters: GET /v3/nodePools requires clusterId (the tool used to
+// call it without one and got API_ERROR, cloud-e2e readonly #23).
 func (s *Registry) handleK8sNodePools(ctx context.Context, args map[string]any) (string, bool) {
 	clusterID := stringArg(args, "cluster_id")
 	if clusterID == "" {
@@ -645,6 +709,9 @@ const (
 	poolError       = "OBJECT_STATUS_ERROR"
 )
 
+// poolSettling are the statuses another change put a pool in and the
+// platform takes it out of on its own: a scale waits for them to settle
+// before it decides (D99, П4), as a power tool does for a VM.
 var poolSettling = map[string]bool{
 	"OBJECT_STATUS_PENDING": true, "OBJECT_STATUS_PROVISIONING": true, "OBJECT_STATUS_RESUMING": true,
 	poolScalingUp: true, poolScalingDown: true, "OBJECT_STATUS_STOPPING": true, "OBJECT_STATUS_SUSPENDING": true,
@@ -655,10 +722,19 @@ var poolSettling = map[string]bool{
 // being deleted, or is deleted.
 var poolGoing = map[string]bool{"OBJECT_STATUS_DELETING": true, "OBJECT_STATUS_DELETED": true}
 
+// maxPoolCount is the largest count a request of mk8s carries: the
+// specification declares FixedScale.count an int32. A bound of the
+// request, not of what the platform accepts; the schema of the tool
+// refuses a count beyond it before the planner (D36) — over MCP a JSON
+// number of any size arrives, and int(float64) of it is another number.
 const maxPoolCount = math.MaxInt32
 
+// poolSettleTimeout bounds the wait before the question for a pool in a
+// transient status of another change, as a VM's (D53: 30 s).
 const poolSettleTimeout = 30 * time.Second
 
+// scaleWait is how long, in seconds, a scale waits for its operation, as a
+// delete does (D74). A variable only so that tests can shorten it.
 var scaleWait = opWaitMaxSeconds
 
 // poolClusterName writes into out the cluster of the pool card by its
@@ -688,6 +764,12 @@ func poolScale(card map[string]any) (desired int, fixed bool) {
 	return int(n), true
 }
 
+// planK8sNodePoolScale is the planner of k8s_nodepool_scale (gate.go; D99,
+// П1–П6; docs/internal/briefs/k8s-nodepools.md): it reads the pool before
+// the question and answers by what it reads — the pool has the count (a
+// repeat: success with no question and no write), is on its way to it
+// (waited for with no second request), cannot be scaled (refused before
+// the question), or the preview of the request.
 func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "nodepool_id")
 	if id == "" {
@@ -696,6 +778,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 	if _, ok := args["count"]; !ok {
 		return nil, usageErr("count is required", "нужен count")
 	}
+	// The bounds of count are the schema's (D36): 0 to maxPoolCount.
 	count := intArg(args, "count", 0)
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {
@@ -835,6 +918,8 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 		}
 		preview["message"] = i18n.Tf("k8s_nodepool_scale adds %d billable node(s) to node pool %s: %d → %d.",
 			"k8s_nodepool_scale добавляет платные узлы в группу %[2]s: %[1]d шт., было %[3]d, станет %[4]d.", add, label, desired, count)
+		// No price without a probe of the price: the class and where the
+		// rates are (CLAUDE.md §6, axis 4).
 		will["price_classes"] = []engine.ResourcePrice{{Resource: engine.ResourceK8sNodePool, Class: engine.PricePaidUnpriced,
 			Note: i18n.T("price unknown, the resource is billable: the nodes of a pool are billed for their flavor and disk by the rates at tariff_url",
 				"цена неизвестна, ресурс платный: узлы группы тарифицируются по своей конфигурации и диску, тарифы — по tariff_url")}}
@@ -854,6 +939,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 		warnings = append(warnings, i18n.Tf("the pool is in status %s, not running: whether the platform accepts the scale is unknown",
 			"группа в состоянии %s, а не работает: примет ли платформа изменение — неизвестно", quoteCloud(status)))
 	}
+	// Each is said, the one not in the place of the other (A19-26, #2435).
 	if len(warnings) > 0 {
 		preview["warning"] = strings.Join(warnings, "; ")
 	}
@@ -936,6 +1022,11 @@ func (s *Registry) poolScaleFailed(ctx context.Context, cli *mk8s.Client, id str
 	return errAnswer(cause, map[string]any{"nodepool_id": id, "state": status}), true
 }
 
+// planK8sNodePoolDelete is the planner of k8s_nodepool_delete (gate.go;
+// D99, docs/internal/briefs/k8s-nodepools.md): the delete of every *_delete
+// (deletePlan, deleteOutcome), with what goes with a pool in its preview —
+// the cluster, the nodes, their flavor and disk — and whether the cluster
+// is left with no pool.
 func (s *Registry) planK8sNodePoolDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	const tool = "k8s_nodepool_delete"
 	id := stringArg(args, "nodepool_id")
@@ -1001,6 +1092,8 @@ func (s *Registry) planK8sNodePoolDelete(ctx context.Context, args map[string]an
 			i18n.Tf("node pool %s: the node pools of its cluster could not be read, so evo cannot tell whether it is the last one; nothing was sent", "группа узлов %s: список групп её кластера не прочитан — последняя ли она, evo сказать не может; ничего не отправлено", id),
 			i18n.T("Repeat the call; k8s_nodepools shows the pools of the cluster.", "Повторите вызов; группы кластера показывает evo k8s nodepools."), err)
 	}
+	// A pool that stays is not one that runs: in error, stopped or on its
+	// way, it is not a working node the cluster keeps (FB19I-10).
 	last, running := true, false
 	var idle []string
 	for _, o := range pools {
@@ -1129,14 +1222,23 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	if id, st, ok := takenName(listed, name); ok {
 		return answered(nameTakenResult(i18n.T("node pool", "группа узлов"), name, id, st, "k8s_nodepools cluster_id="+clusterID)), nil
 	}
+	// The nodes' flavor before the consent, as the masters' (D29): an
+	// explicit one with a GPU or not in the catalogue is refused before
+	// the question, and the preview names the one chosen.
 	pc, err := cli.ProductConfiguration(ctx)
 	if err != nil {
 		return nil, err
 	}
-	flavor, err := pickK8sFlavor(pc.Flavors, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
+	flavor, err := pickK8sFlavor(pc.Flavors, k8sDataPlane, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
 	if err != nil {
 		return nil, err
 	}
+	// Nodes subnet + security group: explicit, else from the cluster's zone,
+	// before the consent as the flavor (A12, D29): the preview names them,
+	// and a pool that cannot get them is refused before the question.
+	// The zone was the product's default zone and the subnet fell back to
+	// the project's first subnet of any zone — the class of L-08 for worker
+	// nodes (release audit, L-08 follow-up).
 	zoneRef := stringArg(args, "zone")
 	clusterProject := ""
 	if zoneRef == "" {
@@ -1184,15 +1286,17 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 		sgID, sgName = sgs[i].ID, sgs[i].Name
 	}
 
+	// The number of nodes and the size of their disks are billed: the
+	// preview names them, defaults included (FB15-41).
 	count := intArg(args, "count", 2)
 	diskSize := intArg(args, "disk_gb", 20)
-	// The preview is built for the question only: its price is a request
-	// a consented call does not make.
+	// Resolve the price for the initial preview and its consent check.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, nil, k8sPreview(engine.ResourceK8sNodePool, name, args,
 			map[string]any{"flavor": flavor.Name, "flavor_id": flavor.FlavorID, "cpu": flavor.CPU, "ram_gb": flavor.RAM, "count": count, "disk_gb": diskSize,
 				"zone": zone.name, "nodes_subnet_id": nodesSubnetID, "nodes_subnet_name": nodesSubnetName,
 				"security_group_id": sgID, "security_group_name": sgName,
+				// evo chooses it: the preview names it (CLAUDE.md §6, axis 4).
 				"update_strategy": mk8s.StrategyRollingUpdate}))
 		if err != nil {
 			return nil, err
@@ -1203,7 +1307,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: firstNonEmptyStr(clusterProject, pid), provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := mk8s.CreateNodePoolReq{
 			ClusterID:            clusterID,
 			Name:                 name,
@@ -1244,6 +1348,9 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	}}, nil
 }
 
+// nodePoolName is the node pool's name: the argument, else nodepool-1.
+// The preview shows the same default the create uses; it showed an empty
+// name (release audit, L-10).
 func nodePoolName(args map[string]any) string {
 	return firstNonEmptyStr(stringArg(args, "name"), "nodepool-1")
 }
@@ -1265,6 +1372,9 @@ func checkK8sMasterCount(args map[string]any) error {
 	}
 }
 
+// k8sArgsError checks the arguments of k8s_plan and k8s_create that need
+// no API, before the confirmation gate. master_count=2 used to become 1
+// with only a warning (release audit, L-27).
 func k8sArgsError(args map[string]any) error {
 	if err := checkPositiveIntArgs(args, "cpu", "ram_gb"); err != nil {
 		return err
@@ -1272,6 +1382,8 @@ func k8sArgsError(args map[string]any) error {
 	if err := checkK8sMasterCount(args); err != nil {
 		return err
 	}
+	// The name the cluster gets, by the rule of the mk8s specification
+	// (QA-15): the API refused it only after the plan.
 	return k8sClusterName(k8sClusterNameArg(args))
 }
 
@@ -1287,6 +1399,10 @@ type k8sZoneRef struct {
 	name, computeID, mk8sID string
 }
 
+// k8sZone resolves the cluster's zone: the 'zone' argument (name or UUID),
+// else the default zone of productConfiguration. A zone neither the compute
+// API nor mk8s knows, or one mk8s does not offer, is USAGE (release audit,
+// L-08).
 func (s *Registry) k8sZone(ctx context.Context, pc *mk8s.ProductConfig, ref string) (k8sZoneRef, error) {
 	ref = firstNonEmptyStr(ref, pc.DefaultZone)
 	if ref == "" {
@@ -1326,6 +1442,8 @@ func (s *Registry) k8sZone(ctx context.Context, pc *mk8s.ProductConfig, ref stri
 			}
 		}
 	}
+	// The Russian hint is the CLI's (MCP speaks English, D6): evo's
+	// commands, not the tools (Cursor review of 1.2.2, CUR122-5).
 	hint := i18n.T("k8s_options lists the zones of Managed Kubernetes.", "Зоны Managed Kubernetes — в выводе evo k8s options.")
 	if len(offered) > 0 {
 		hint = i18n.Tf("Zones of Managed Kubernetes: %s (k8s_options).", "Зоны Managed Kubernetes: %s (evo k8s options).", strings.Join(offered, ", "))
@@ -1337,6 +1455,9 @@ func (s *Registry) k8sZone(ctx context.Context, pc *mk8s.ProductConfig, ref stri
 		return k8sZoneRef{}, clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("zone %s is not offered for Managed Kubernetes", "зона %s недоступна для Managed Kubernetes", z.name), hint)
 	case z.mk8sID == "":
+		// The product lists no zones: the compute ID is sent as is. A wrong
+		// one is a 400 before anything is created, while no zones at all
+		// puts the masters in the API's default zone (L-08).
 		z.mk8sID = z.computeID
 	case z.computeID == "":
 		z.computeID = z.mk8sID
@@ -1362,6 +1483,12 @@ func (s *Registry) subnetZoneID(ctx context.Context, pid, subnetID string) strin
 	return ""
 }
 
+// k8sVIPSubnet is the subnet of the control-plane private VIP: subnet_id
+// as given, else the zone's main subnet (provision.PickSubnet, as deploy).
+// A subnet of another zone is CONFIG_INVALID: the masters went to one zone
+// and the VIP to another, and the cluster's nodes stayed NotReady; the
+// lookup used to fall back to the project's first subnet of any zone
+// (release audit, L-08).
 func (s *Registry) k8sVIPSubnet(ctx context.Context, pid, subnetID string, zone k8sZoneRef) (id, name string, err error) {
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -1459,6 +1586,13 @@ func firstNonEmptyStr(vals ...string) string {
 	return ""
 }
 
+// k8sPreview is the preview of k8s_create and k8s_add_nodepool: what the
+// call settled before the consent in place of the arguments of the same
+// name, and the other arguments as given. resolved holds flavor, cpu,
+// ram_gb and zone; for a cluster also version, master_count and subnet_id
+// (k8sPlan.resolved), for a node pool nodes_subnet_id and
+// security_group_id (D29, A12). evo has no rate card for Managed Kubernetes: the preview links
+// its tariff (Price).
 func k8sPreview(resource, name string, args, resolved map[string]any) engine.CreatePreview {
 	p := engine.CreatePreview{Resource: resource, Name: name}
 	z, _ := resolved["zone"].(string)

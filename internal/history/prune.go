@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package history
@@ -13,10 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+// The bounds of the journal (the owner's decision of 17.11: 90 days,
+// 64 MB; the ТЗ of the journal, §0, 9).
 const (
 	// KeepDays is how long a file of a day stays.
 	KeepDays = 90
@@ -39,7 +42,10 @@ var planned = func() {}
 const (
 	// LiveName is the file the live lines of the files retired go to:
 	// read always, whatever their age.
-	LiveName  = "live.jsonl"
+	LiveName = "live.jsonl"
+	// StrayName is the file the lines a pruning found in a file not their
+	// day's go to (ofFile): no reader takes them, none is dropped («Риск»,
+	// 324-3; #2297: what evo does not understand is kept).
 	StrayName = "stray.jsonl"
 	// prunedName marks the day of the last pruning: once a day.
 	prunedName = "pruned"
@@ -66,6 +72,12 @@ const (
 // ~5 s (a hypothesis until it is measured on a journal of a person).
 var pruneLimit = 10 * time.Second
 
+// DeferredFile is a file a pruning was left undone for: its name, how many
+// of its lines evo does not write (NotEvos), how many lines of LiveName are
+// not read — of days after the mark, or with the mark gone: evo's own may
+// be among them («Риск», conclusion 358, У4) — and how many are live
+// (Live): a resource made and not removed, an outcome not known. The file
+// is not one to remove while any is, and LiveName never.
 type DeferredFile struct {
 	Name    string `json:"name"`
 	NotEvos int    `json:"lines_not_evos,omitempty"`
@@ -103,6 +115,24 @@ type rawLine struct {
 	stray bool
 }
 
+// Prune keeps the journal of dir in its bounds: a file of a day older than
+// KeepDays goes, then the oldest ones while the journal is over the
+// ceiling — today's never. What is live in a file that goes is kept in
+// LiveName first: a resource made and not removed, an outcome not known,
+// and any line this reader cannot read or does not know (a newer evo wrote
+// it: not this one's to drop) — checked by check as the reader checks it
+// (ReadAll), so a line history skips closes nothing here either (Астра,
+// #2297). A line of another day in the file of a day (ofFile) is kept in
+// StrayName, which no reader takes lines of. The live lines are written whole to a temp
+// file and renamed, then the files go: a kill between the two leaves a
+// line twice, which a reader reads once (ReadAll), never none.
+//
+// It runs at most once a day (a mark in the directory) and within a limit
+// of time: what does not fit goes on next time. It reads the journal and
+// checks every state a kill can leave without the lock of the journal, and
+// takes it for its writes only — a line written meanwhile waits for no
+// pruning, and puts the writes off to the next call (changed). A directory
+// that is not there is nothing to prune.
 func Prune(dir string, now time.Time, check Check) (Pruned, error) {
 	var p Pruned
 	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
@@ -246,6 +276,17 @@ func Prune(dir string, now time.Time, check Check) (Pruned, error) {
 		nothing = nothing && r.ok && !r.stray
 	}
 
+	// What the reader finds live is what it found before, in every state
+	// the pruning leaves the journal in — a kill after any of its writes,
+	// and its end: each is read before the first write. A journal it would
+	// change — lines evo does not write, where a line it keeps is closed by
+	// one it drops (Астра, #2346, #2347) — is left as it is: the pruning
+	// keeps what it cannot show it keeps.
+	//
+	// A line of LiveName not in its place and taken in no file of a day —
+	// the mark gone or older than LiveName, a folder copied in part — may
+	// be evo's own: it is not moved, and the pruning is put off («Риск»,
+	// conclusion 356, У1).
 	dayTaken := map[string]bool{}
 	regular := true // every line in its place, every file of a day after the mark
 	for _, n := range days {

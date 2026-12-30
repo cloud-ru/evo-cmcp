@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -17,15 +18,17 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/login"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/login"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
+// loginConfig is the login's Config; the tests point it at the world of
+// B-2 (internal/loginworld).
 var loginConfig = login.Default
 
 // loginSay tells the address to open on stderr: two lines of text, or one
@@ -43,14 +46,20 @@ func loginSay(cmd *cobra.Command) func(message, url string) {
 
 // openBrowser opens a URL in the person's browser; the tests replace it.
 var openBrowser = func(u string) error {
+	return browserCommand(u).Start()
+}
+
+func browserCommand(u string) *exec.Cmd {
+	name, args := "xdg-open", []string{u}
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", u).Start()
+		name = "open"
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
-	default:
-		return exec.Command("xdg-open", u).Start()
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", u}
 	}
+	cmd := exec.Command(name, args...)
+	cmd.Env = config.BrowserChildEnv()
+	return cmd
 }
 
 func newLoginCmd() *cobra.Command {
@@ -73,6 +82,7 @@ func newLoginCmd() *cobra.Command {
 					return login.RefuseScopeFlag(n)
 				}
 			}
+			// --for '' is no audience: not the default one (#1095).
 			if cmd.Flags().Changed("for") && forWhom == "" {
 				return clerrors.New(clerrors.CodeUsage, login.EFor(), "")
 			}
@@ -105,6 +115,9 @@ func newLoginCmd() *cobra.Command {
 				cfg.Open = nil
 			}
 			cfg.Tell = loginTell(cmd)
+			// The intent of the key belongs to the profiles, not to a
+			// folder: doctor names it from any folder (№ 37; «Риск»,
+			// conclusion 75).
 			cfg.IntentDir = intent.ConfigDir()
 			warnBeforeLogin(cfg.Tell, store, choice.For)
 			res, err := login.Login(cmd.Context(), cfg, choice, store)
@@ -160,6 +173,8 @@ func newLoginCmd() *cobra.Command {
 			return nil
 		},
 	}
+	// evo login takes no --yes (R-47): its help does not offer the global
+	// one (#1095 (о)); the flag is shown again for the other commands.
 	cmd.SetHelpFunc(func(c *cobra.Command, args []string) {
 		restore := hideLoginYes(c)
 		defer restore()
@@ -184,6 +199,13 @@ func hideLoginYes(c *cobra.Command) func() {
 	return func() {}
 }
 
+// loginPreselect is the project the consent page offers checked (R-48):
+// CLOUDRU_PROJECT_ID, as for every command, else the project of the
+// profile of now; with where it came from. --project filters the list and
+// wins over both.
+// loginPreselectFor is the project picked beforehand from the profile the
+// key goes to: --for agent reads the profile agent, not default (#1095
+// (п)); with no --for, the page's default «Мне».
 func loginPreselectFor(s loginStore, a login.Audience) (id, from string, env bool) {
 	if a == "" {
 		a = login.ForMe
@@ -228,6 +250,8 @@ func (s loginStore) Refuses(a login.Audience) error {
 	return nil
 }
 
+// writableConfigDir checks, before the browser, that the key can be saved:
+// the directory of the profiles is made and written to (#1095 (б)).
 func writableConfigDir() error {
 	dir := config.Dir()
 	err := config.MkdirPrivate(dir)
@@ -245,6 +269,8 @@ func writableConfigDir() error {
 	return nil
 }
 
+// warnBeforeLogin names, before the browser, a key the profile already has
+// and keys in the environment, which come before the profile (#1095 (и)).
 func warnBeforeLogin(tell func(string), s loginStore, a login.Audience) {
 	if a == "" {
 		a = login.ForMe
@@ -297,6 +323,8 @@ func loginTell(cmd *cobra.Command) func(string) {
 // request.
 func loginChoice(project, forWhom, ttl string) (login.Choice, error) {
 	c := login.Choice{Project: strings.TrimSpace(project), For: login.Audience(forWhom)}
+	// A project is an ID or a name: not blank, no control character, not
+	// longer than 128 characters — refused before the browser (#1095).
 	if project != "" && (c.Project == "" || utf8.RuneCountInString(c.Project) > 128 ||
 		strings.IndexFunc(c.Project, unicode.IsControl) >= 0) {
 		return c, clerrors.New(clerrors.CodeUsage, login.EProject(), "")
@@ -305,6 +333,8 @@ func loginChoice(project, forWhom, ttl string) (login.Choice, error) {
 		return c, clerrors.New(clerrors.CodeUsage, login.EFor(), "")
 	}
 	if ttl != "" {
+		// The term is «7d», «30d» or «90d»: «7» alone is refused, as the
+		// help names the values with «d» (plan 1.8, #1087).
 		days, hasD := strings.CutSuffix(ttl, "d")
 		n, err := strconv.Atoi(days)
 		ok := err == nil && hasD

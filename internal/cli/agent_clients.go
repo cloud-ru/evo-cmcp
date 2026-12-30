@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -13,8 +14,14 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/agentconf"
+	"github.com/shatim-ops/evo-cli/internal/agentconf"
 )
+
+// The MCP clients 'evo agent setup' knows, as data: where each keeps its
+// servers, under which key, and how it spells an entry. A client is a row
+// of agentClients; the code reads the table and has no case per client.
+// The owner's decisions on the defaults (docs/internal/agent-setup/spec.md,
+// В-1…В-4) are the constants and the readOnly column below.
 
 // agentScope is where a configuration lives: the project (the working
 // directory) or the user's home.
@@ -25,10 +32,22 @@ const (
 	scopeUser    agentScope = "user"
 )
 
+// defaultScope is the scope without --scope (В-1, D22): the project, so
+// what is connected is in sight and nothing lives globally. A client may
+// name another (agentClient.scope), and one without a file of its scope
+// uses the one it has.
 const defaultScope = scopeProject
 
+// defaultToolsets are the groups the agent sees without --toolsets (В-2):
+// deploy and the VM with its network, disks and images, not all ~150 tools;
+// and auth (whoami, doctor): the tools an agent is told to call first when
+// a call fails on the key or lands in an unexpected project (D2-W).
 var defaultToolsets = []string{"deploy", "vm", "vpc", "disk", "image", "auth"}
 
+// releasedDefaultToolsets is the default of the released evo (1.7.2), before
+// auth joined it: an entry evo wrote with it is evo's own, and a setup
+// without --toolsets replaces it after the diff and the consent, without
+// --force («Риск», conclusion 87).
 var releasedDefaultToolsets = []string{"deploy", "vm", "vpc", "disk", "image"}
 
 // configFormat is the language of a client's configuration file.
@@ -171,6 +190,10 @@ type agentClient struct {
 	dropOnHTTP  []string
 	dropOnStdio []string
 
+	// fullPath: the client starts evo by the full path of this evo, not
+	// from a PATH — a desktop app does not read the shell's PATH. evo
+	// doctor checks such an entry (agentEntryChecks), and reads it as JSON:
+	// a client of fullPath has a JSON file (TestDoctor_ClientsOfFullPathAreRead).
 	fullPath bool
 	// stdioOnly: the file holds only servers the client starts itself;
 	// a remote server is connected in the client's settings (--http is
@@ -239,6 +262,7 @@ var agentClients = []agentClient{
 			scopeProject: {clientFile{base: inWorkDir, rel: "AGENTS.md"}, false},
 			scopeUser:    {clientFile{base: inHome, rel: ".codex/AGENTS.md"}, false},
 		},
+		// Codex reads .codex/config.toml of a trusted project only (D22).
 		scope:  scopeUser,
 		urlKey: "url", tokenEnvKey: "bearer_token_env_var",
 		noteEN: "Codex reads .codex/config.toml of a project only when the project is trusted; --scope project writes that file.",
@@ -367,6 +391,11 @@ const evoCommand = "evo"
 // executable is the path of this evo (a variable: the tests set it).
 var executable = os.Executable
 
+// command is what the client starts: this evo by the path it was started
+// by (fullPath), else evo from the client's PATH. A link is not resolved:
+// a package manager keeps the link and replaces what it points to on an
+// update (Homebrew: /opt/homebrew/bin/evo → Cellar/evo/<version>; «Риск»,
+// R-53). server refuses a client of fullPath when the path is unknown.
 func (c agentClient) command() string {
 	if !c.fullPath {
 		return evoCommand

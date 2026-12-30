@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -8,23 +9,26 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/journal"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/journal"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
+// evo diag: the session journal of evo (D46). Local commands: the journal
+// is a file on the machine where evo runs, and a client of the MCP server
+// has no business with it.
 func newDiagCmd() *cobra.Command {
 	cmd := asGroup(&cobra.Command{
 		Use: "diag",
-		Short: i18n.T("Session journal of evo for troubleshooting: on, off, status, export",
-			"Журнал сессии evo для разбора проблем: включить, выключить, состояние, выгрузка"),
+		Short: i18n.T("Session journal of evo for a dogfood: on, off, status, export",
+			"Журнал сессии evo для догфуда: включить, выключить, состояние, выгрузка"),
 		Long: i18n.T(`The session journal records each call of a tool, through the CLI and the
 MCP server alike: the tool, the names of its arguments (no values), the
 reason of an error, consent, duration and the size of the answer. No value
@@ -63,6 +67,9 @@ func newDiagSwitchCmd(on bool) *cobra.Command {
 	}
 }
 
+// exportError is the error of an export of journal s: an empty journal
+// says how to fill it — on right after 'evo diag on' it has nothing yet
+// (F23, agent runs of Grok on 1.6.0).
 func exportError(s journal.Summary, err error) error {
 	if !errors.Is(err, journal.ErrEmpty) {
 		return err
@@ -131,7 +138,7 @@ and sizes, no values.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if out == "" {
-				out = "evo-journal-" + time.Now().UTC().Format("20060102-150405") + ".jsonl"
+				out = "evo-journal-" + clock.Now().UTC().Format("20060102-150405") + ".jsonl"
 			}
 			if _, err := os.Lstat(out); err == nil {
 				return clerrors.New(clerrors.CodeUsage,
@@ -139,6 +146,8 @@ and sizes, no values.`,
 					i18n.T("Pick another --out.", "Укажите другой --out."))
 			}
 			if flagDryRun {
+				// What the export would copy, read only (FB180-6): no
+				// journal is refused as the export refuses it.
 				s, err := journal.Describe()
 				if _, serr := os.Lstat(s.Path); err == nil && errors.Is(serr, os.ErrNotExist) {
 					err = journal.ErrEmpty

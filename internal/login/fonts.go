@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package login
@@ -9,6 +10,11 @@ import (
 	"strings"
 )
 
+// fontFiles are the four faces of SB Sans the pages use (the macket of
+// «Дизайн», handoff/fonts). SB Sans is a typeface of the Sber ecosystem,
+// used in evo by permission of Cloud.ru (the owner's decision 05.11) and
+// not under the Apache License 2.0: fonts/NOTICE.md and NOTICE.
+//
 //go:embed fonts/*.woff2
 var fontFiles embed.FS
 

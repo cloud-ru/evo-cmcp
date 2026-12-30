@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 //go:build windows
@@ -8,18 +9,18 @@ package intent
 import (
 	"os"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // ManualCloseSupported returns an explicit refusal on Windows without touching
-// the filesystem. Native Windows support is planned for 1.11.
+// the filesystem.
 func ManualCloseSupported() error {
 	return clerrors.New(
 		clerrors.CodeConfigInvalid,
 		i18n.T(
-			"Manual closing of intent receipts is not supported on Windows yet and is planned for 1.11.",
-			"Ручное закрытие записей намерений на Windows пока не поддерживается и запланировано на 1.11.",
+			"Manual closing of intent receipts is not supported on Windows yet.",
+			"Ручное закрытие записей намерений на Windows пока не поддерживается.",
 		),
 		i18n.T(
 			"Use 'evo doctor' or 'evo history --check' to inspect open receipts.",

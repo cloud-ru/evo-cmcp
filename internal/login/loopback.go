@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package login
@@ -15,10 +16,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
+// Login signs the person in and makes the access they grant (contract
+// B-1, steps 1–19). store names the profile of the chosen audience, holds
+// its key now and keeps the new one. Access is granted only by «Grant
+// access» on the consent page («Риск», conclusion 24); the terminal asks
+// nothing, the choice is the page's (the owner's decision of 06.11, #1084).
 func Login(ctx context.Context, cfg Config, choice Choice, store Store) (Result, error) {
 	s := &session{cfg: cfg, choice: choice, store: store,
 		state: random(16), nonce: random(16), verifier: random(32)}
@@ -49,6 +55,9 @@ func Login(ctx context.Context, cfg Config, choice Choice, store Store) (Result,
 		"code_challenge": {challenge(s.verifier)}, "code_challenge_method": {"S256"},
 	}.Encode()
 
+	// The page says until when it works: after the wait the loopback is
+	// closed, and its button meets nothing (B-5). Set before the server
+	// starts, a little before the timer: the page never promises more.
 	s.until = s.cfg.Now().Add(cfg.Wait)
 	lb := &loopback{s: s, host: "127.0.0.1:" + strconv.Itoa(port), done: make(chan outcome, 1)}
 	srv := &http.Server{Handler: lb, ReadHeaderTimeout: 10 * time.Second}
@@ -93,8 +102,13 @@ func Login(ctx context.Context, cfg Config, choice Choice, store Store) (Result,
 			return s.answer(o)
 		default:
 		}
+		// The end of the wait is not a Ctrl-C: its own code (plan 1.8,
+		// #1087, audit of 06.11).
 		return Result{}, at(stepWait, clierrors.New(clierrors.CodeLoginTimeout, eTimeout(cfg.Wait), eTimeoutHint(cfg.Wait)))
 	case <-ctx.Done():
+		// close waits for a request under way: a grant that began goes on
+		// to its end, and its result is the answer, not «interrupted»
+		// (plan 1.8, #1095, D3: the key was saved, evo said «interrupted»).
 		lb.close()
 		select {
 		case o := <-lb.done:
@@ -147,6 +161,8 @@ type outcome struct {
 	err error
 }
 
+// loopback serves the redirect and the consent on 127.0.0.1: one code, one
+// choice, of this login's state only (contract B-1, invariant 3).
 type loopback struct {
 	s    *session
 	host string
@@ -154,7 +170,10 @@ type loopback struct {
 
 	mu    sync.Mutex
 	phase int // 0: waiting for the code; 1: the consent; 2: ended
-	last  *page
+	// last is the page that ended the consent: a second «Grant access» of
+	// this login (a double click) is shown it again, not a refusal
+	// (plan 1.8, #1095, round 4).
+	last *page
 }
 
 const (
@@ -198,6 +217,12 @@ func (l *loopback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusForbidden)
 		return
 	}
+	// same-origin, not no-referrer: under no-referrer a browser sends
+	// «Origin: null» with the page's own form (Fetch), and fromPage could
+	// not tell it from a forged one (release audit 1.8, L23). The pages load
+	// nothing of another origin, so the code and state of the address still
+	// go nowhere else (N19). The header is the one policy: a <meta
+	// name="referrer"> of a page overrides it (Grok F1).
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "no-store")
 	// The fonts of the pages: static, without the lock a grant may hold.
@@ -232,6 +257,12 @@ func (l *loopback) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	own := l.ownState(q.Get("state"))
 	if l.phase != phaseCode || !own {
+		// This login's own state once more (the link opened again, a
+		// browser that reloads it): the same 403, and the way back to the
+		// page that works, not «sign in again» (release audit 1.8, L5).
+		// A redirect of the provider with a state is a person's tab: a
+		// page with the product's name, not a bare address (№ 26); the
+		// rest of the surface stays plain text.
 		switch {
 		case own:
 			writePage(w, http.StatusForbidden, refusedPage(tAlreadyOpenTitle(), tAlreadyOpen()).signed(l.s.user()))
@@ -273,12 +304,21 @@ func (l *loopback) callback(w http.ResponseWriter, r *http.Request) {
 		l.end(outcome{err: err})
 		return
 	}
+	// R-47: the consent is this page's own token, apart from the state the
+	// terminal shows; it is in this answer only, which is served once.
 	l.s.consent = random(16)
 	l.s.tellPreselect()
 	l.phase = phaseConsent
 	writePage(w, http.StatusOK, consentPage(l.s))
 }
 
+// consent takes the person's choice once: the grant or the cancel.
+// fromPage tells a POST of the consent page itself: Origin, when the
+// browser sends it, is the loopback's exactly — another port of 127.0.0.1
+// is another origin, «null» is no origin — and Sec-Fetch-Site, when sent,
+// is same-origin. A request with neither is no browser's: a local process
+// that has the page's tokens anyway (the class of N37). «Риск», conclusion
+// 36, 1(а); Grok R2 E3: a key granted by a forged POST.
 func (l *loopback) fromPage(r *http.Request) bool {
 	if o := r.Header.Values("Origin"); len(o) > 0 && (len(o) != 1 || o[0] != "http://"+l.host) {
 		return false
@@ -311,6 +351,10 @@ func (l *loopback) consent(w http.ResponseWriter, r *http.Request) {
 		l.end(outcome{err: cancelled()})
 		return
 	}
+	// The grant does not end with the connection of the request: a browser
+	// drops it on a double click or F5, and a grant cut there rolls back —
+	// or leaves a key it asked for and never heard of («Риск», conclusion
+	// 39; plan 1.8, #1095, round 4). Its own requests carry their timeouts.
 	ctx := context.WithoutCancel(r.Context())
 	p, aud, days, err := l.s.chosen(r.PostForm)
 	if err != nil {
@@ -402,6 +446,9 @@ func (s *session) answer(o outcome) (Result, error) {
 	return o.res, s.withUnchecked(o.err)
 }
 
+// withUnchecked names in the details of a refusal why the right was not
+// confirmed beforehand, which the terminal and the page leave out
+// («Риск», conclusion 35.4).
 func (s *session) withUnchecked(err error) error {
 	var ce *clierrors.CLIError
 	if s.unchecked == "" || !errors.As(err, &ce) {

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package iamadmin
@@ -11,9 +12,13 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
+
+// The requests of evo login (B-3, contract B-1, steps 10–18 and the
+// rollback), with the token of the person who signed in; logout deletes
+// the key with the token of its own account.
 
 // Check is one question of evaluate: may the caller do Action on
 // ResourceID. A person asks for themselves: userId and serviceAccountId
@@ -55,6 +60,9 @@ func (c *Client) BulkEvaluate(ctx context.Context, checks []Check) ([]bool, erro
 	return out, nil
 }
 
+// Actions lists the names of the IAM catalog of actions. evo login reads
+// it only when evaluate answers false, to tell «no right» from «no such
+// action» («Риск», R-49).
 func (c *Client) Actions(ctx context.Context) ([]string, error) {
 	return list(ctx, c, "actions", "/api/v1/actions", nil, "actions", "name", func(m map[string]any) (string, error) {
 		return str(m, "name"), stringFields(m, []string{"name"})

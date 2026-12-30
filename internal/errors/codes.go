@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package errors
@@ -21,14 +22,20 @@ const (
 	CodeSSHHostKeyUnsupported = "SSH_HOST_KEY_UNSUPPORTED"
 	CodeComposeInvalid        = "COMPOSE_INVALID"
 	CodeComposeNotFound       = "COMPOSE_NOT_FOUND"
-	CodeUploadFailed          = "UPLOAD_FAILED"
-	CodeComposeFailed         = "COMPOSE_FAILED"
-	CodeConfigInvalid         = "CONFIG_INVALID"
-	CodeStateCorrupted        = "STATE_CORRUPTED"
-	CodeStateLocked           = "STATE_LOCKED" // another deploy/destroy holds the state lock; exit 1
-	CodeUnhealthy             = "UNHEALTHY"    // verify: a service did not answer; exit 1
-	CodeDeployInProgress      = "DEPLOY_IN_PROGRESS"
-	CodeServerBusy            = "SERVER_BUSY" // exit 1
+	// CodeUploadFailed, CodeComposeFailed: deploy ended at the upload of
+	// the compose file or at docker compose up on the VM (D87); exit 1.
+	CodeUploadFailed   = "UPLOAD_FAILED"
+	CodeComposeFailed  = "COMPOSE_FAILED"
+	CodeConfigInvalid  = "CONFIG_INVALID"
+	CodeStateCorrupted = "STATE_CORRUPTED"
+	CodeStateLocked    = "STATE_LOCKED" // another deploy/destroy holds the state lock; exit 1
+	CodeUnhealthy      = "UNHEALTHY"    // verify: a service did not answer; exit 1
+	// CodeDeployInProgress: logs or verify of a deployment deploy has not
+	// finished (D76); exit 1.
+	CodeDeployInProgress = "DEPLOY_IN_PROGRESS"
+	// CodeServerBusy: evo mcp --http refused a tool call over its own limit
+	// of concurrent calls; Cloud.ru was not asked (release audit, L-03).
+	CodeServerBusy = "SERVER_BUSY" // exit 1
 
 	CodeConfirmationRequired = "CONFIRMATION_REQUIRED"
 	CodeUsage                = "USAGE"         // unknown command or flag, bad arguments

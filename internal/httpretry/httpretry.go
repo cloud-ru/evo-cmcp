@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package httpretry is an http.RoundTripper that repeats requests Cloud.ru
@@ -26,16 +27,25 @@ import (
 	"sync/atomic"
 	"time"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/product"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/product"
 )
 
+// HTTP/2 health check of the base transport: a connection that read
+// nothing for h2ReadIdle is pinged, and one that does not answer the ping
+// in h2PingTimeout is closed, so the next request dials again. Without it a
+// long-lived server (evo mcp) kept a connection that died behind a proxy,
+// and every call on it waited for its client's timeout (60 s) until the
+// server was restarted (LLM run of Grok on 1.6.0, G2-6).
 const (
 	h2ReadIdle    = 30 * time.Second
 	h2PingTimeout = 15 * time.Second
 )
 
+// MinTLS is the oldest TLS evo speaks: its own declaration, not the default
+// of the Go release it is built with (release plan 1.9). TLS 1.3 as the
+// minimum waits for a probe of every address evo calls.
 const MinTLS = tls.VersionTLS12
 
 // NewBaseTransport is a new transport with the settings of
@@ -202,6 +212,43 @@ func WriteRefused(ctx context.Context) error {
 	return nil
 }
 
+// NoteWriteStrict admits a single external mutation. The sender calls it
+// immediately before tools/call, after discovery and all read-only checks.
+func NoteWriteStrict(ctx context.Context) error {
+	c, ok := ctx.Value(writesKey{}).(*writes)
+	_, read := ctx.Value(notAChangeKey{}).(bool)
+	if !ok || read {
+		return i18n.Err("external write requires a write counter", "для внешнего изменения нужен счётчик отправок")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Discovery and the write share one deadline. Keep at least ten
+	// seconds for the RPC before marking the intent as sent.
+	if until, ok := ctx.Deadline(); ok && until.Before(time.Now().Add(10*time.Second)) {
+		return context.DeadlineExceeded
+	}
+	if c.n.Load() != 0 {
+		return i18n.Err("external write already counted", "отправка внешнего изменения уже учтена")
+	}
+	if c.mark != nil {
+		c.marked, c.err = c.mark()
+		if c.err != nil {
+			return c.err
+		}
+		if !c.marked {
+			return i18n.Err("external write requires an open intent", "для внешнего изменения нужно открытое намерение")
+		}
+	}
+	c.n.Add(1)
+	return nil
+}
+
 // NoteWrite counts one write of ctx right before it goes out. A write
 // that goes out other than over HTTP — kubectl, helm, a command over ssh
 // — is told by its sender; evo's HTTP clients tell their own. An error:
@@ -238,6 +285,10 @@ func NotAChange(ctx context.Context) context.Context {
 
 type onceKey struct{}
 
+// Once is ctx for a request sent once: an error or a status the Transport
+// would repeat is the answer at once. For a read beside the one a call is
+// for, whose failure the call names instead of waiting it out («Риск»,
+// conclusion 209, У1: the interfaces vm_get reads beside the card).
 func Once(ctx context.Context) context.Context {
 	return context.WithValue(ctx, onceKey{}, true)
 }
@@ -304,6 +355,11 @@ func (t uaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // answered 401 to (OnTokenRejected).
 var tokenRejected atomic.Pointer[func(token string)]
 
+// OnTokenRejected sets f to be told the bearer token of every request a
+// Cloud.ru API answers 401 to, whichever client sent it: the token
+// provider drops that token, so the next call exchanges the key again
+// instead of sending a token the services reject until its deadline
+// (G140-3). nil stops it.
 func OnTokenRejected(f func(token string)) {
 	if f == nil {
 		tokenRejected.Store(nil)
@@ -386,6 +442,16 @@ func HTMLAsBadGateway(resp *http.Response) *http.Response {
 	return badGateway(resp, `{"message":"Cloud.ru answered an HTML page with HTTP `+strconv.Itoa(resp.StatusCode)+` instead of the API's answer"}`)
 }
 
+// RouteNotFoundAsBadGateway turns a 404 the service did not write into a
+// 502 (D63): a route or an address that is not there, not a resource that
+// is gone. Read as «not found», a moved API answered a delete with
+// already_deleted while the resource lived on (E1). The service's 404 is
+// JSON: an array (compute) or an object with its code and message (VPC,
+// NLB, DNS, mk8s, AR, Secret Manager; api-probe 33 and 34, 2 of 2). The
+// gateway's is empty, HTML, plain text, {"error_msg": …} (VPC, NLB,
+// Container Apps), or grpc-gateway's routing error — code 5 with the
+// message "Not Found" and nothing else (DNS, mk8s, AR), which no service
+// gives a resource. A HEAD has no body to tell them by and stays a 404.
 func RouteNotFoundAsBadGateway(req *http.Request, resp *http.Response) *http.Response {
 	if resp.StatusCode != http.StatusNotFound || req.Method == http.MethodHead {
 		return resp
@@ -440,6 +506,11 @@ func s3ServiceNotFound(body []byte) bool {
 	return e.Code == "NoSuchBucket" || e.Code == "NoSuchKey"
 }
 
+// peek reads the first n bytes of body at most. It returns them and the
+// body to give the caller in its place: those bytes, then the rest of
+// body — or, when the read ended with an error, that error, not an end
+// that reads as the whole answer (#1746, #1769). Every layer of Transport
+// that reads a body before its caller does reads it through peek.
 func peek(body io.ReadCloser, n int64) ([]byte, io.ReadCloser, error) {
 	head, err := io.ReadAll(io.LimitReader(body, n))
 	rest := io.Reader(body)
@@ -574,6 +645,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		reads, _ = req.Context().Value(readAttemptsKey{}).(*readAttempts)
 	}
 	resp, err := t.renewing(req, reads)
+	// The answer RoundTrip gives, whichever way it came — the first one or
+	// the one to the renewed token (FB160-1) — is read for a 404 the
+	// service did not write (D63).
 	if err == nil && !t.Policy.Keep404 {
 		resp = RouteNotFoundAsBadGateway(req, resp)
 	}

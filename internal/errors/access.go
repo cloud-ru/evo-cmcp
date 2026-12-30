@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package errors
 
-import "github.com/cloud-ru/evo-cmcp/internal/i18n"
+import "github.com/shatim-ops/evo-cli/internal/i18n"
 
 // The hints of a Cloud.ru service that refused a request IAM gave a token
 // for. 401 and 403 mean different things to fix: the key (revoked, expired,

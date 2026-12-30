@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -13,11 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // looksUUID is a cheap check to tell a UUID from a human name.
@@ -25,15 +26,13 @@ func looksUUID(s string) bool {
 	return len(s) == 36 && strings.Count(s, "-") == 4
 }
 
-var strictVMRef = map[string]bool{"vm_start": true, "vm_stop": true, "vm_reboot": true, "vm_resize": true, "vm_console": true}
-
 // resolveVM finds a VM by id or name, as the released tools do.
 func (s *Registry) resolveVM(ctx context.Context, ref, projectID string) (*provision.VM, error) {
 	return s.resolveVMFor(ctx, "", ref, projectID)
 }
 
 // resolveVMFor finds the VM tool names by id or name in the project's
-// list: the one point a reference to a VM is resolved at (strictVMRef).
+// list: the one point a reference to a VM is resolved at (Decl.StrictVMRef).
 func (s *Registry) resolveVMFor(ctx context.Context, tool, ref, projectID string) (*provision.VM, error) {
 	// Once a call: the layer of intents resolves the VM a call names
 	// before the plan of the tool does (changeRule.target).
@@ -61,7 +60,7 @@ func (s *Registry) listedVM(ctx context.Context, tool, ref, projectID string) (*
 			found = append(found, v)
 		}
 	}
-	strict := strictVMRef[tool]
+	strict := s.declOf(tool).StrictVMRef
 	switch {
 	case len(found) == 0 && strict:
 		return nil, clierrors.New(clierrors.CodeVMNotFound,
@@ -108,15 +107,27 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 		if az, ok := d["availability_zone"].(map[string]any); ok {
 			row["zone"] = az["name"]
 		}
-		// attached VMs
-		if vms, ok := d["vms"].([]any); ok && len(vms) > 0 {
-			names := make([]any, 0, len(vms))
-			for _, x := range vms {
-				if vm, ok := x.(map[string]any); ok {
-					names = append(names, vm["name"])
-				}
+		vms, servers, vmsKnown, serversKnown := diskAttachmentInventory(d)
+		// Filter only on confirmed attachment data. A server with a
+		// missing display name still establishes an attachment by ID.
+		if vmsKnown && serversKnown {
+			row["attached"] = len(vms) > 0 || len(servers) > 0
+		} else {
+			row["attached"] = "unknown"
+		}
+		var missing []map[string]any
+		if !vmsKnown {
+			missing = append(missing, fieldNotReported("vms"))
+		} else if len(vms) > 0 {
+			names := make([]string, 0, len(vms))
+			for _, vm := range vms {
+				names = append(names, firstNonEmptyStr(stringArg(vm, "name"), stringArg(vm, "id")))
 			}
 			row["attached_to"] = names
+		}
+		projectDiskServers(row, servers, serversKnown, &missing)
+		if len(missing) > 0 {
+			row["not_checked"] = missing
 		}
 		out = append(out, row)
 	}
@@ -129,6 +140,8 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	name := stringArg(args, "name")
 	sizeGB := intArg(args, "size_gb", 0)
+	// One message per argument: "'name' and 'size_gb' (>0) are required"
+	// named the name that was given (QA 20.10, QA-13).
 	if name == "" {
 		return answered(usageT("'name' is required", "нужен 'name'"), true), nil
 	}
@@ -175,6 +188,9 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			return nil, fmt.Errorf(i18n.T("zone %q not found", "зона %q не найдена"), z)
 		}
 	} else {
+		// No zone anywhere is refused before the preview, as provision's
+		// (D86, D15): the preview showed an empty zone, and the create went
+		// out without one.
 		if eng.Config.Region == "" {
 			err := engine.NoZoneError("zone")
 			return answered(errAnswer(err, deployFields(err, nil)), true), nil
@@ -201,14 +217,15 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		}
 	}
 
+	// A name taken before the call: refused before the question, so a lost
+	// answer's disk found by the name is the call's own (D49).
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
 	}
 	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, commandForCaller(ctx, "disk_list")); refused {
 		return answered(ans, true), nil
 	}
-	// The preview is built for the question only: its price is a request
-	// a consented call does not make.
+	// Resolve the price for the initial preview and its consent check.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, eng, diskCreatePreview(eng, req, attachTo, vmID, stringArg(args, "zone")))
 		if err != nil {
@@ -224,7 +241,7 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: req.ProjectID, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		disk, err := eng.Cloud.CreateDisk(ctx, req)
 		diskID, _ := disk["id"].(string)
 		if err != nil || diskID == "" {
@@ -250,6 +267,11 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			return diskCreated(ctx, eng, res, disk, pid)
 		}
 
+		// Auto-attach. A disk just created is "creating": attached at once,
+		// Cloud.ru answered 422 "Disk has no openstack_id" and the answer still
+		// said created (release audit, L-24). It is attached once available; a
+		// disk that does not get there or an attach that fails is a partial
+		// answer with the disk's ID, an error, and disk_attach to finish.
 		res["disk_id"] = diskID
 		state, waitErr := waitDiskAvailable(ctx, eng, diskID, pid)
 		// The POST is a receipt. Only a subsequent read of this ID can
@@ -267,6 +289,8 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		res["disk"] = disk
 		partial := func(err error) (string, bool) {
 			res["status"] = "partial"
+			// A command names the id only in the form of an id; another is
+			// said in quotes, with no command («Риск», 291-2, 314).
 			hint := i18n.T("Attach it with disk_attach once disk_list shows it available; whether to delete it instead (disk_delete) — ask the person.",
 				"Когда disk_list покажет состояние available, подключите диск через disk_attach. Об удалении через disk_delete спросите человека.")
 			if isUUID(diskID) {
@@ -281,6 +305,8 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		if waitErr != nil {
 			var lim *diskAtLimit
 			if errors.As(waitErr, &lim) {
+				// The disk is the call's (D49): disk_attach finishes it, with
+				// the consent this call was given.
 				answer := diskAtLimitAnswer(lim, diskID, i18n.T("it is attached once available.", "диск подключится, когда станет available."), "disk_attach", diskAttachArgs(diskID, attachTo))
 				answer["disk"] = disk
 				return toJSON(answer), false
@@ -302,6 +328,7 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			}
 			res["disk"] = d
 		} else {
+			// Not the create's "creating" without a word (axis 2).
 			delete(res, "disk")
 			res["disk_note"] = i18n.Tf("The disk is attached; its state after the attach was not read (%v): disk_list shows it.",
 				"Диск подключён; его состояние после подключения прочитать не удалось (%v): его показывает evo disk list.", err)
@@ -312,6 +339,9 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 	}}, nil
 }
 
+// diskReadyTimeout bounds the wait for a new disk to become available
+// before it is attached. A live disk took 149 s (Grok live run on 1.3.0,
+// N3): 2 minutes failed the attach of a disk about to be ready.
 const diskReadyTimeout = 5 * time.Minute
 
 // waitDiskAvailable polls disk_list until the disk is "available", at the
@@ -346,6 +376,12 @@ func waitDiskAvailable(ctx context.Context, eng *engine.Engine, diskID, projectI
 	return last, err
 }
 
+// waitDisk polls disk_list until done says the disk's state ends the wait,
+// at the VM poll interval (Engine.Timings.VMPollInterval, 5 s by default),
+// for at most limit (or Timings.VMPollTimeout when shorter); it returns
+// the last state read and, when the wait ran out, how long it waited. The wait says the disk's state when it changes, in
+// the CLI and over MCP alike (waiting: a format of the disk and its state),
+// so a wait is not silent (CLAUDE.md §6, axis 2).
 func waitDisk(ctx context.Context, eng *engine.Engine, diskID, projectID string, limit time.Duration,
 	waiting string, done func(state string) (bool, error)) (last string, timedOut time.Duration, err error) {
 	last, timedOut, atLimit, reads, err := waitState(ctx, eng, limit,
@@ -379,6 +415,9 @@ func (e *diskFailed) Error() string {
 	return i18n.Tf("the disk is in state %s", "состояние диска %s", quoteCloud(e.state))
 }
 
+// diskAtLimit ends a wait for a disk at the limit of an MCP call (D69):
+// the disk goes on in the cloud, the answer says its state and the step
+// that goes on from there.
 type diskAtLimit struct {
 	state string
 	reads waitReads
@@ -395,6 +434,9 @@ func diskAtLimitAnswer(lim *diskAtLimit, diskID, why, tool string, nextArgs map[
 	answer := map[string]any{"status": lim.state, "disk_id": diskID, "disk_state": lim.state,
 		"next": i18n.Tf("Disk %s is %s at the time limit of an MCP call; %s Call %s to go on: it waits for the disk again.",
 			"Диск %s — %s к пределу времени вызова; %s Чтобы продолжить, повторите %s: команда снова дождётся диска.", diskID, quoteCloud(lim.state), why, i18n.T(tool, cliCommand(tool)))}
+	// The status is evo's word: a state of Compute's own, else waiting —
+	// a state the list does not know is the cloud's text, and stays in
+	// disk_state, which the marker names («Риск», conclusion 390).
 	if !slices.Contains(diskStates, lim.state) {
 		answer["status"] = "waiting"
 	}
@@ -403,10 +445,17 @@ func diskAtLimitAnswer(lim *diskAtLimit, diskID, why, tool string, nextArgs map[
 	return answer
 }
 
+// diskAttachArgs are the arguments of disk_attach that go on with the
+// attach of disk diskID to VM vm, with the consent the call was given: the
+// next step of disk_create attach_to and of disk_attach at the limit of an
+// MCP call (D69).
 func diskAttachArgs(diskID, vm string) map[string]any {
 	return map[string]any{"disk_id": diskID, "vm": vm, "confirmed": true}
 }
 
+// settlingPlan is the plan of tool whose disk did not settle by the limit
+// of an MCP call (D53, D69): no question yet — the disk's state and the same
+// call again.
 func settlingPlan(err error, diskID, tool string, args map[string]any) (*Plan, error) {
 	var lim *diskAtLimit
 	if !errors.As(err, &lim) {
@@ -415,17 +464,36 @@ func settlingPlan(err error, diskID, tool string, args map[string]any) (*Plan, e
 	return answered(toJSON(diskAtLimitAnswer(lim, diskID, i18n.T("it cannot be changed until its state settles.", "менять его можно, когда состояние устоится."), tool, maps.Clone(args))), false), nil
 }
 
-var diskTransient = map[string]bool{"attaching": true, "detaching": true, "extending": true, "creating": true}
+// diskTransient are the states of a disk the platform changes on its own
+// and refuses to attach, detach or resize it in (422
+// disk_can_not_be_detached_from_current_state: cloud-e2e of the 1.5
+// candidate, run 142, #521). Any other state — known or not — is left to
+// the platform, as before D53.
+var diskTransient = map[string]bool{
+	"attaching": true, "detaching": true, "extending": true, "creating": true,
+	"reimaging": true, "backing_up": true, "image_creating": true,
+}
 
+// diskSettleTimeout bounds the wait before the question for a disk in a
+// transient state (D53, the owner's answer to #542: 30 s, under the call
+// timeout of MCP clients).
 const diskSettleTimeout = 30 * time.Second
 
+// settledDisk reads the disk before the question of disk_attach,
+// disk_detach and disk_resize (D53): a disk in a transient state is waited
+// for, saying its state, for at most diskSettleTimeout; one that does not
+// settle is refused before the question with its state and what to do,
+// not by the platform after consent. It returns the disk as last read.
 func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[string]any, error) {
 	d, err := checkedDisk(ctx, eng.Cloud, diskID)
 	if err != nil {
 		return nil, err
 	}
 	if st, _ := d["state"].(string); !diskTransient[st] {
-		return d, nil
+		// Some cards report only status. Prefer state when both are present.
+		if st != "" || !diskTransient[stringArg(d, "status")] {
+			return d, nil
+		}
 	}
 	last, timedOut, err := waitDisk(ctx, eng, diskID, eng.Config.ProjectID, diskSettleTimeout,
 		i18n.T("Disk %s: %s, waiting until it settles…", "Диск %s: %s, жду, пока состояние устоится…"),
@@ -434,13 +502,27 @@ func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[st
 	case err != nil:
 		return nil, err
 	case timedOut > 0:
-		return nil, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("disk %s is in state %s: it cannot be changed until the state settles", "диск %s в состоянии %s: менять его можно, когда состояние устоится", diskID, quoteCloud(firstNonEmptyStr(last, "unknown"))),
-			i18n.T("Repeat the call when disk_list shows the disk available or in_use.", "Повторите вызов, когда disk_list покажет диск в available или in_use."))
+		return nil, diskBusyError(diskID, last)
 	}
-	return checkedDisk(ctx, eng.Cloud, diskID)
+	d, err = checkedDisk(ctx, eng.Cloud, diskID)
+	if err != nil {
+		return nil, err
+	}
+	// The card can still be busy even after the list reports a settled state.
+	if st := diskState(d); diskTransient[st] {
+		return nil, diskBusyError(diskID, st)
+	}
+	return d, nil
 }
 
+func diskBusyError(diskID, state string) error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("disk %s is in state %s: it cannot be changed until the state settles", "диск %s в состоянии %s: менять его можно, когда состояние устоится", diskID, quoteCloud(firstNonEmptyStr(state, "unknown"))),
+		i18n.T("Repeat the call when disk_list shows the disk available or in_use.", "Повторите вызов, когда disk_list покажет диск в available или in_use."))
+}
+
+// planDiskAttach plans the attach of an existing disk to a VM (gate.go):
+// the VM and the disk's state are read before the question (D53).
 func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Plan, error) {
 	diskID := stringArg(args, "disk_id")
 	vmRef := stringArg(args, "vm")
@@ -460,21 +542,30 @@ func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_attach", args)
 	}
-	for _, v := range diskVMs(disk) {
+	vms, err := diskVMsForChange(disk)
+	if err != nil {
+		return nil, err
+	}
+	// A repeat (D81, D26): the disk is attached to this VM already.
+	for _, v := range vms {
 		if v["id"] == vmID {
 			return answered(toJSON(map[string]any{"status": "already_attached", "disk_id": diskID, "vm_id": vmID}), false), nil
 		}
 	}
-	if ans, refused := anotherVMsDisk("disk_attach", diskID, vmID, disk); refused {
+	if ans, refused := anotherVMsDisk(true, diskID, vmID, vms); refused {
 		return answered(ans, true), nil
 	}
 	return &Plan{Preview: map[string]any{
 		"message":     i18n.T("disk_attach attaches the disk to the VM.", "disk_attach подключает диск к ВМ."),
-		"will_attach": diskChangeTarget(diskID, disk, vm),
+		"will_attach": diskChangeTarget(diskID, disk, vm, vms),
 	},
 		Execute: func(ctx context.Context) (string, bool) {
 			r, err := eng.Cloud.AttachDisk(ctx, diskID, vmID, eng.Config.ProjectID)
 			if err != nil && diskNotReady(err) {
+				// A disk just created is not attachable yet: 422 "Disk has no
+				// openstack_id" (CMP-15; live run 18.10 — disk_attach right after
+				// disk_create). Wait until it is available, as disk_create
+				// attach_to does (L-24), and attach once more.
 				if _, werr := waitDiskAvailable(ctx, eng, diskID, eng.Config.ProjectID); werr != nil {
 					var lim *diskAtLimit
 					if errors.As(werr, &lim) {
@@ -491,7 +582,11 @@ func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Pl
 		}}, nil
 }
 
-func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM) map[string]any {
+// diskChangeTarget is what disk_attach and disk_detach change, as the plan
+// read it before the question (axis 4; agent run of 1.7.0: the preview
+// named neither the disk nor the VM): the disk — its id, name and size —
+// and the VM — its id and name. The names are the cloud's (Decl.Untrusted).
+func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM, vms []map[string]any) map[string]any {
 	out := map[string]any{"disk_id": diskID, "vm_id": vm.ID, "vm_name": vm.Name}
 	if name, _ := disk["name"].(string); name != "" {
 		out["disk_name"] = name
@@ -499,14 +594,24 @@ func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM) map[
 	if size, ok := numberValue(disk["size"]); ok {
 		out["size_gb"] = size
 	}
-	if vms := diskVMs(disk); len(vms) > 0 {
+	// The VM above is the argument; the VMs the disk is attached to are
+	// the cloud's answer, which may name another («Риск · 1.8», R-34).
+	if len(vms) > 0 {
 		out["attached_vms"] = vms
 	}
 	return out
 }
 
-func anotherVMsDisk(tool, diskID, vmID string, disk map[string]any) (string, bool) {
-	vms := diskVMs(disk)
+// anotherVMsDisk refuses, before the question, disk_attach or disk_detach
+// of a disk that VMs other than vmID have (D81, the second half): Cloud.ru
+// attaches a disk to one VM at a time — the attach to a second VM, a
+// shared disk too, answered 422 after consent (the probe of shared disks,
+// 2 of 2, CMP-27) — and a detach from a VM the disk is not on fails too.
+// One decision for both («Риск», conclusion 9): USAGE with the VMs' ids
+// (attached_vms, the cloud's names marked untrusted) and the way: the VM
+// the disk is on, which the person chooses to take it from («Риск», R-41).
+// The answer and true when refused.
+func anotherVMsDisk(attaching bool, diskID, vmID string, vms []map[string]any) (string, bool) {
 	if len(vms) == 0 {
 		return "", false
 	}
@@ -519,15 +624,18 @@ func anotherVMsDisk(tool, diskID, vmID string, disk map[string]any) (string, boo
 		ids = append(ids, id)
 		labels = append(labels, quoteCloud(id))
 	}
+	// The ids of the card are the cloud's: in quotes in the text, and a
+	// command only with an id of the form of an id («Риск», 291-2, 314;
+	// Астра #2323).
 	on, other := strings.Join(labels, ", "), ids[0]
 	var err error
 	switch {
-	case tool == "disk_attach" && isUUID(other):
+	case attaching && isUUID(other):
 		err = clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("disk %s is attached to VM %s: Cloud.ru attaches a disk to one VM at a time; nothing was attached", "диск %s подключён к ВМ %s: Cloud.ru подключает диск только к одной ВМ; ничего не подключено", diskID, on),
 			i18n.Tf("To move it, detach it from that VM first (disk_detach disk_id=%s vm=%s) — whether that VM can lose it, ask the person.",
 				"Чтобы перенести диск, сначала отключите его от той ВМ (disk_detach disk_id=%s vm=%s) — может ли та ВМ остаться без него, спросите человека.", diskID, other))
-	case tool == "disk_attach":
+	case attaching:
 		err = clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("disk %s is attached to VM %s: Cloud.ru attaches a disk to one VM at a time; nothing was attached", "диск %s подключён к ВМ %s: Cloud.ru подключает диск только к одной ВМ; ничего не подключено", diskID, on),
 			i18n.T("To move it, detach it from that VM first; evo vm list shows the VM — whether that VM can lose it, ask the person.",
@@ -546,29 +654,41 @@ func anotherVMsDisk(tool, diskID, vmID string, disk map[string]any) (string, boo
 	return errAnswer(err, map[string]any{"attached_vms": vms}), true
 }
 
-// diskVMs are the VMs disk is attached to, as its GetDisk answer names
-// them: id, name and whether it is the VM's boot disk.
-func diskVMs(disk map[string]any) []map[string]any {
-	list, _ := disk["vms"].([]any)
-	var vms []map[string]any
-	for _, v := range list {
-		vm, _ := v.(map[string]any)
-		if vm == nil {
-			continue
+// Only VM attachments may enter VM-specific hints or repeat handling.
+func diskVMsForChange(disk map[string]any) ([]map[string]any, error) {
+	list, servers, err := diskAttachments(disk)
+	if len(servers) > 0 {
+		var names []string
+		for _, server := range servers {
+			names = append(names, quoteCloud(firstNonEmptyStr(stringArg(server, "name"), stringArg(server, "id"))))
 		}
+		return nil, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("Disk attached to Bare Metal: %s.", "Диск подключён к Bare Metal: %s.", strings.Join(names, ", ")),
+			i18n.T("Detach the disk from Bare Metal before deleting it or changing VM attachments.",
+				"Отключите диск от Bare Metal перед удалением или изменением подключения к ВМ."))
+	}
+	if err != nil {
+		return nil, err
+	}
+	var vms []map[string]any
+	for _, vm := range list {
 		id, _ := vm["id"].(string)
 		name, _ := vm["name"].(string)
 		primary, _ := vm["primary"].(bool)
 		vms = append(vms, map[string]any{"id": id, "name": name, "primary": primary})
 	}
-	return vms
+	return vms, nil
 }
 
+// diskNotReady: the attach was refused because the disk is not ready yet
+// (422 "Disk has no openstack_id", CMP-15).
 func diskNotReady(err error) bool {
 	var se *provision.StatusError
 	return errors.As(err, &se) && se.Status == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(se.Body), "openstack_id")
 }
 
+// planDiskDetach plans the detach of a disk from a VM (gate.go): the VM
+// and the disk's state are read before the question (D53).
 func (s *Registry) planDiskDetach(ctx context.Context, args map[string]any) (*Plan, error) {
 	diskID := stringArg(args, "disk_id")
 	vmRef := stringArg(args, "vm")
@@ -588,15 +708,20 @@ func (s *Registry) planDiskDetach(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_detach", args)
 	}
-	if st, _ := disk["state"].(string); st == "available" && len(diskVMs(disk)) == 0 {
+	vms, err := diskVMsForChange(disk)
+	if err != nil {
+		return nil, err
+	}
+	// A repeat (D81, D26): no VM has the disk.
+	if st, _ := disk["state"].(string); st == "available" && len(vms) == 0 {
 		return answered(toJSON(map[string]any{"status": "already_detached", "disk_id": diskID, "vm_id": vmID}), false), nil
 	}
-	if ans, refused := anotherVMsDisk("disk_detach", diskID, vmID, disk); refused {
+	if ans, refused := anotherVMsDisk(false, diskID, vmID, vms); refused {
 		return answered(ans, true), nil
 	}
 	return &Plan{Preview: map[string]any{
 		"message":     i18n.T("disk_detach detaches the disk from the VM.", "disk_detach отключает диск от ВМ."),
-		"will_detach": diskChangeTarget(diskID, disk, vm),
+		"will_detach": diskChangeTarget(diskID, disk, vm, vms),
 	},
 		Execute: func(ctx context.Context) (string, bool) {
 			r, err := eng.Cloud.DetachDisk(ctx, diskID, vmID, eng.Config.ProjectID)
@@ -629,6 +754,9 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
+	// The disk before the question: a shrink the API refuses, the same
+	// size changes nothing — both failed after consent (G13-3, W5); a
+	// transient state is waited for or refused (D53).
 	d, err := settledDisk(ctx, eng, diskID)
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_resize", args)
@@ -646,15 +774,26 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
 		}
 	}
-	note := resizedNote(d)
+	vms, servers, vmsKnown, serversKnown := parseDiskAttachments(d)
+	_, reported := d["vms"]
+	if !serversKnown || (reported && !vmsKnown) {
+		return nil, incompleteAttachments()
+	}
+	host := i18n.T("the host", "хосте")
+	if len(vms) > 0 {
+		host = i18n.T("the VM", "ВМ")
+	} else if len(servers) > 0 {
+		host = i18n.T("the Bare Metal server", "сервере Bare Metal")
+	}
+	note := resizedNote(d, host, len(vms) > 0)
 	preview, err := s.completePreview(ctx, nil, engine.CreatePreview{Resource: engine.ResourceDiskResize, Name: diskID,
 		Disk: &deployplan.DiskSpec{SizeGB: sizeGB}})
 	if err != nil {
 		return nil, err
 	}
 	return &Plan{Preview: map[string]any{
-		"message": i18n.Tf("disk_resize grows disk %s to %d GB (grow only; billable). NB: after resize you must grow the partition+filesystem on the VM (e.g. growpart + resize2fs). Free-tier disks are rejected by the API.",
-			"disk_resize увеличит диск %s до %d ГБ (только увеличение; платно). После этого раздел и файловую систему на ВМ нужно расширить (например, growpart и resize2fs). Диски бесплатного тарифа API не увеличивает.", diskID, sizeGB),
+		"message": i18n.Tf("disk_resize grows disk %s to %d GB (grow only; billable). NB: after resize you must grow the partition+filesystem on %s (e.g. growpart + resize2fs). Free-tier disks are rejected by the API.",
+			"disk_resize увеличит диск %s до %d ГБ (только увеличение; платно). После этого раздел и файловую систему на %s нужно расширить (например, growpart и resize2fs). Диски бесплатного тарифа API не увеличивает.", diskID, sizeGB, host),
 		"preview": preview,
 	}, Execute: func(ctx context.Context) (string, bool) {
 		d, err := eng.Cloud.ResizeDisk(ctx, diskID, sizeGB, eng.Config.ProjectID)
@@ -669,7 +808,11 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 // it): the boot disk's device and partition are the image's; a data disk
 // is another device, often with no partition (agent run of 1.7.0, c0, m1:
 // the note named /dev/vda for a data disk).
-func resizedNote(disk map[string]any) string {
+func resizedNote(disk map[string]any, host string, onVM bool) string {
+	if !onVM {
+		return i18n.Tf("Disk grown. On %s, identify the disk and extend its partition (if present) and filesystem.",
+			"Диск увеличен. На %s найдите этот диск и расширьте раздел, если он есть, и файловую систему.", host)
+	}
 	if boot, _ := disk["bootable"].(bool); boot {
 		return i18n.T("Disk grown. On the VM grow the partition + filesystem to use it: e.g. `growpart /dev/vda 2 && resize2fs /dev/vda2`.",
 			"Диск увеличен. Чтобы место стало доступно, на ВМ расширьте раздел и файловую систему: например, `growpart /dev/vda 2 && resize2fs /dev/vda2`.")
@@ -688,6 +831,8 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
+	// A disk that is not in the project is already deleted (D26): the
+	// preview asked consent for any id.
 	projectID := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"), eng.Config.ProjectID)
 	disk, err := checkedDisk(provision.WithExpectedProject(ctx, projectID), eng.Cloud, diskID)
 	if err != nil {
@@ -705,7 +850,15 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	if deleting := alreadyDeleting(label, state, map[string]any{"id": diskID, "name": name, "status": state}); deleting != nil {
 		return deleting, nil
 	}
+	// Refuse deletion immediately during image and backup operations.
+	switch state {
+	case "reimaging", "backing_up", "image_creating":
+		return nil, diskBusyError(diskID, state)
+	}
 	if vms, err := diskAttachedError(diskID, disk); err != nil {
+		if len(vms) == 0 {
+			return nil, err
+		}
 		return answered(errAnswer(err, map[string]any{"disk_id": diskID, "attached_vms": vms}), true), nil
 	}
 	preview := map[string]any{"message": i18n.Tf("disk_delete permanently destroys disk %s and its data.",
@@ -722,13 +875,25 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 		}}, nil
 }
 
+// diskAttachedError refuses the delete of a disk a VM still has (D59):
+// Cloud.ru answers it with 422 after consent («Primary disk can not be
+// deleted without vm»), and the disk's VMs are in the GetDisk answer the
+// plan reads anyway. The hint names the way out per VM: a boot disk goes
+// with its VM (destroy), a data disk is detached first (disk_detach); vms
+// are the VMs, for the answer's attached_vms (Decl.Untrusted). nil for a
+// disk no VM has.
 func diskAttachedError(diskID string, disk map[string]any) ([]map[string]any, error) {
-	vms := diskVMs(disk)
+	vms, err := diskVMsForChange(disk)
+	if err != nil {
+		return nil, err
+	}
 	var names, ways []string
 	for _, vm := range vms {
 		id, name, primary := vm["id"].(string), vm["name"].(string), vm["primary"].(bool)
 		label := quoteCloud(firstNonEmptyStr(name, id))
 		names = append(names, label)
+		// A command names the VM's id only in the form of an id; another
+		// VM is named in quotes, with no command («Риск», 291-2, 314).
 		switch {
 		case !isUUID(id) && primary:
 			ways = append(ways, i18n.Tf("It is the boot disk of VM %s: it goes with the VM — whether to delete the VM, ask the person; evo vm list shows it.",
@@ -753,6 +918,10 @@ func diskAttachedError(diskID string, disk map[string]any) ([]map[string]any, er
 		strings.Join(ways, " "))
 }
 
+// diskCreatePreview is the preview of disk_create: the disk as resolved,
+// the zone (by name when the call gave one), the VM it is attached to — as
+// the call named it and by the id the name resolved to: two VMs may share
+// a name (§6, axis 4) — and its price.
 func diskCreatePreview(eng *engine.Engine, req provision.CreateDiskReq, attachTo, attachToVMID, zoneArg string) engine.CreatePreview {
 	zone := &deployplan.RefSpec{ID: req.AvailabilityZoneID}
 	if zoneArg != "" && !looksUUID(zoneArg) {
@@ -767,6 +936,18 @@ func diskCreatePreview(eng *engine.Engine, req provision.CreateDiskReq, attachTo
 	return p
 }
 
+// diskCreated is the answer of disk_create without attach_to: created for
+// a disk the platform made available, as before — the disk is waited for
+// as the attach waits for it, within the limit of the call; one still
+// being made at the limit is creating, with its state and disk_list of
+// that disk as the next step; one the platform failed to make is its
+// refusal, with the disk's id (CLAUDE.md §6, axis 2; Астра #1814: the
+// answer said created, its disk creating; «Риск» conclusion 227). The
+// outcome is the wait's: a read after it that names the disk otherwise —
+// not available, or no disk — does not make created say creating (Астра
+// #1854). A wait the caller cancelled is INTERRUPTED (D69), with the disk's
+// id and the same next step. A state of the cloud in a text of evo is
+// quoted (quoteCloud).
 func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]any, projectID string) (string, bool) {
 	id, _ := disk["id"].(string)
 	st := diskState(disk)
@@ -796,6 +977,9 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 			// Not available by the end of the wait: still being made.
 			cancelled = errors.Is(err, context.Canceled)
 		default:
+			// The disk as it is now, when the read names it available;
+			// else the create's answer, with its id (axis 3) and the
+			// state the wait saw.
 			d, e := eng.Cloud.GetDisk(ctx, id)
 			// An empty optional read adds nothing to the confirmed list
 			// result. Never use a non-empty card without proving its ID.
@@ -826,6 +1010,8 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 		}
 		res["disk_id"] = id
 		res["disk_state"] = st
+		// The cloud's state is quoted, "unknown" too; none is evo's own
+		// word, not in quotes, so the two read apart (Астра #2176).
 		word := quoteCloud(st)
 		if !known {
 			word = i18n.T("in an unknown state", "в неизвестном состоянии")

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -6,7 +7,7 @@ package tools
 import (
 	"context"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/config"
 )
 
 // VMAccessMode describes how the owner can receive credentials for a new VM.

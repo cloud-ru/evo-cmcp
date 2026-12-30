@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package vmstage runs a long stage of deploy on the VM — the Docker
+// install, docker compose up — apart from the SSH session that starts it,
+// and reads how it goes (D69, variant C, owner's decision 03.11). The
+// session can end, by the budget of an MCP call or a lost connection, and
+// the stage goes on; the next call reads it instead of starting it again.
 package vmstage
 
 import (
@@ -12,7 +18,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // Stage is what the VM says of a stage.

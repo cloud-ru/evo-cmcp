@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -15,9 +16,19 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
+
+// Completion of argument values by Tab (release plan 1.5, dogfood 28.10):
+// an argument that names a resource of the project or an entry of a
+// catalogue is completed from the read tool that lists them. One place
+// decides which list completes which argument (completionOf): Decl.Completes
+// of the tool, valueRefs by the argument's name (a name or an id of the
+// list), then the kinds of Decl.IDArgs by their listTool, with a tool's
+// exceptions in Decl.NoCompletion. The CLI asks Complete for every
+// command alike. Nothing here writes, asks for consent or goes to the
+// journal; a secret's value is never listed.
 
 // completion is the list an argument's values come from.
 type completion struct {
@@ -54,13 +65,25 @@ var valueRefs = map[string]completion{
 	"security_group_id":    {list: "list_security_groups", field: "id"},
 }
 
+// completionOf is how (tool, arg) is completed, if it is; an argument of
+// Decl.RefArgs takes a name (D57), so names are offered too. An argument
+// whose schema declares a strict format (such as format:uuid) never inserts
+// resource names as values: only the formatted value is offered, with the
+// resource name kept in Candidate.Note.
 func (r *Registry) completionOf(tool, arg string) (completion, bool) {
-	c, ok := r.completionDeclared(tool, arg)
+	t, ok := r.Lookup(tool)
+	// The empty name is for root flags. An external tool must never
+	// inherit a cloud list, even via an explicit completion or ID kind.
+	if (!ok && tool != "") || t.Decl.External {
+		return completion{}, false
+	}
+	c, ok := r.completionDeclared(t.Decl, arg)
 	if !ok {
 		return completion{}, false
 	}
-	if takesName(tool, arg) {
+	if t.Decl.takesName(arg) {
 		c.byName = true
+		c.foldName = true
 	}
 	if r.argHasFormat(tool, arg) {
 		c.byName = false
@@ -81,14 +104,14 @@ func (r *Registry) argHasFormat(tool, arg string) bool {
 	return f != ""
 }
 
-func (r *Registry) completionDeclared(tool, arg string) (completion, bool) {
-	d := decls[tool]
+func (r *Registry) completionDeclared(d Decl, arg string) (completion, bool) {
 	if _, no := d.NoCompletion[arg]; no {
 		return completion{}, false
 	}
 	// The tool's own declaration decides: its list or none, never the
 	// list valueRefs has for the same name in another product.
 	if c, ok := d.Completes[arg]; ok {
+		c.foldName = c.foldName || c.byName
 		return c, r.listable(c.list)
 	}
 	if c, ok := valueRefs[arg]; ok && r.listable(c.list) {
@@ -105,7 +128,7 @@ func (r *Registry) completionDeclared(tool, arg string) (completion, bool) {
 // listable: the tool is a read the registry has, with no required argument.
 func (r *Registry) listable(name string) bool {
 	t, ok := r.Lookup(name)
-	if !ok || t.Mutating || IsSensitive(t) {
+	if !ok || t.Decl.External || t.Mutating || IsSensitive(t) {
 		return false
 	}
 	req, _ := t.InputSchema["required"].([]string)
@@ -292,10 +315,7 @@ func (r *Registry) primaryCandidateRefused(tool, arg, v string) bool {
 // and image_get) use strings.EqualFold, whereas VM name lookups from
 // valueRefs / kindVM (resolveVM / listedVM) use exact case-sensitive equality.
 func completionNameFold(tool, arg string, c completion) bool {
-	if c.foldName || takesName(tool, arg) {
-		return true
-	}
-	if decl, ok := decls[tool].Completes[arg]; ok && decl.byName {
+	if c.foldName {
 		return true
 	}
 	if spec, ok := listSpecs[tool]; ok {
@@ -383,5 +403,5 @@ func writeCompletionCache(path string, items []map[string]string) {
 	if err != nil || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
 		return
 	}
-	_ = config.WriteFileAtomic(path, data, 0o600)
+	_ = config.WriteFileAtomic(path, data, 0o600) // a link at path is replaced, not written through (R-67)
 }

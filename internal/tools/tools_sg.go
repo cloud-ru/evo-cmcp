@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,15 +11,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+// sgRuleGoneTimeout bounds the wait for a deleted rule to leave its group.
+// How long the platform keeps a rule in "deleting" is not measured (probe
+// Г-11 of the 1.9 plan): the bound is the one a transient state of another
+// change is given to settle.
 const sgRuleGoneTimeout = 30 * time.Second
 
 // sgRuleGone is the state waitState reports for a rule its group lists no
@@ -219,6 +224,10 @@ func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, a
 	return deleted
 }
 
+// sgRuleSource is the source of a rule in words: its prefix, or the group
+// it lets in — named as a group, never as «anywhere» («Риск», conclusion
+// to #1490, У2: a person who reads «22 stays open to anyone» and deletes
+// the other rule loses SSH); a rule that names neither lets in any address.
 func sgRuleSource(r *provision.SGRule) string {
 	switch {
 	case r.RemoteIPPrefix != "":
@@ -254,6 +263,15 @@ func sgRuleLetsIn(r *provision.SGRule, proto string, port int) bool {
 	return covered
 }
 
+// planSGRuleDelete plans sg_rule_delete (gate.go;
+// docs/internal/briefs/sg-rules.md §4): the group and its rules are read
+// before the question. A group that is not there is the call's error; a
+// rule no group of the project has is already deleted (D26); a rule of
+// another group is a wrong call, said with the group the rule is in — not
+// «already deleted». The states of the rule are the rule of every delete
+// (deletePlan, D61). The preview names the rule whole, the group, and
+// what stops getting through; the last rule that lets SSH in to a
+// deployment of this folder is not deleted without allow_cut_ssh.
 func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	sgRef, ruleID := stringArg(args, "security_group"), stringArg(args, "rule_id")
 	if sgRef == "" || ruleID == "" {
@@ -315,6 +333,9 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 		return p, nil
 	}
 	if _, warned := p.Preview["warning"]; !warned && sgRuleFailed(rule.State) {
+		// A rule left in an error of its creation: whether Cloud.ru
+		// deletes a rule in this state is not verified — said, as for the
+		// other error states (the brief, §4: «the outcome is unknown»).
 		p.Preview["warning"] = i18n.Tf("it is in %s: whether Cloud.ru deletes a rule in this state is not verified; list_security_groups with rules=true shows whether it is gone",
 			"оно в состоянии %s: удалит ли Cloud.ru правило в этом состоянии — не проверено; есть ли оно ещё, показывает list_security_groups с rules=true", quoteCloud(rule.State))
 	}
@@ -348,6 +369,13 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 // lets SSH in: one name at every tool that deletes rules.
 const allowCutSSHArg = "allow_cut_ssh"
 
+// sgCutsSSH is the one decision of «the last SSH rule» for a tool that
+// deletes rules of a group (sg_rule_delete, close_ports; D105): evo
+// manages a deployment over port 22, and what address the caller comes
+// from it does not know. True when a rule in going lets TCP 22 in, no rule
+// that stays does, and a deployment of this folder is in the group. A rule
+// the platform is deleting already lets nothing in soon: it is neither
+// taken away by this call nor counted as one that stays.
 func sgCutsSSH(stateDir string, group *provision.SecurityGroup, rules []*provision.SGRule, going map[string]bool) bool {
 	takes := false
 	for _, r := range rules {

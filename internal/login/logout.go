@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package login
@@ -9,16 +10,20 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/iamadmin"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/iamadmin"
 )
 
 // The statuses of the key in the answer of logout.
 const (
 	KeyDeleted        = "deleted"
-	KeyAlreadyDeleted = "already_deleted"
-	KeyRejected       = "rejected"
+	KeyAlreadyDeleted = "already_deleted" // D26: the key was gone already
+	// KeyRejected: IAM does not exchange the key — revoked in the console,
+	// past its term or a wrong secret: nothing can delete it with itself,
+	// and the profile of a dead key loses nothing that works (plan 1.8,
+	// B-5 round 3 (в): the profile stayed, exit 5).
+	KeyRejected = "rejected"
 )
 
 // LogoutResult is what logout did to the key.
@@ -29,6 +34,10 @@ type LogoutResult struct {
 	TokensUntil time.Time
 }
 
+// Logout deletes the key evo login made — by its id, with the token of its
+// own account (R-25) — and only it: the account and its role stay. The
+// caller deletes the profile after this answers; an error leaves the
+// profile, so nothing is lost that still works.
 func Logout(ctx context.Context, adminBase string, key auth.TokenProvider, keyID, serviceAccountID, accessKeyID string) (LogoutResult, error) {
 	// The exchange first: a key IAM refuses is not a failure to delete it.
 	tok, err := key.Token(ctx)

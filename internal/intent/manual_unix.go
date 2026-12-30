@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 //go:build !windows
@@ -11,7 +12,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"golang.org/x/sys/unix"
 )
 

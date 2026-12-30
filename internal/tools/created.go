@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -6,6 +7,13 @@ package tools
 import (
 	"strings"
 )
+
+// What a create made is named in one place (G13-14, Grok wave 2): where its
+// answer gives the id, how to find it by name, and what deletes it. A
+// synchronous stack step took the id from vm_id, id or path of the answer
+// and wrote "ok" when none was there; snat_create answers nat_gateway.id,
+// so stack_destroy got "ok" and the billed gateway stayed. lostCreate
+// reads the id field of its answer and the list tool here as well.
 
 // created is what names the resource a create makes. One of id, arg and
 // none is set.
@@ -29,7 +37,12 @@ type created struct {
 	listArgs    []string
 	// Recovery requires positive lifecycle evidence even if the whole list omits it.
 	requireStatus bool
-	read          string
+	// read is the tool that reads what the create makes — by its id, or
+	// the list of the resource that holds it (the rules of a group) —
+	// when its answer names that read as its next step: beside the list
+	// and an operation, the one step a file of made/ may run (A19-42,
+	// #2470).
+	read string
 	// op is the *_operation polling tool for an async create that may return
 	// an operation_id (including HTTP 202) before a resource ID is assigned.
 	op string

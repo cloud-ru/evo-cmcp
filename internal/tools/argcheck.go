@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -15,23 +16,56 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // checkedArgs refuses, before the handler, the arguments CheckArgs refuses.
-func checkedArgs(name string, schema map[string]any, next Handler) Handler {
+func checkedArgs(t Tool, next Handler) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		if err := checkArgs(name, schema, args); err != nil {
+		if err := CheckArgs(t, args); err != nil {
 			return errResult(err), true
 		}
 		return next(ctx, args)
 	}
 }
 
+// CheckArgs checks args against the schema of tool t, as every call of the
+// tool does before its handler: the one check of the arguments of a tool,
+// for MCP, 'evo tools call' and the commands of the CLI alike (spec.md
+// REQ-8). It refuses an argument the schema does not declare, a scalar of
+// another JSON type than the schema's (a handler read it as absent:
+// confirmed:"true" made a preview, size_gb:"20" answered "size_gb is
+// required" — release audit, R-09, A-013), and an enum value outside the
+// schema's list (matched case-insensitively; args gets it in the schema's
+// spelling). Unknown arguments were silently ignored: destroy
+// {"vm": "orphan-1"} — the name disk_attach uses — fell through to "delete
+// the current deployment" (release QA, D-mcp 4); dns_zone_create
+// {"type": "Private"} made a public zone (D-mcp 7). confirmed is taken by
+// every tool. Arrays and objects are not checked by type (docs/mcp.md): a
+// handler takes them in more than one form ("80,443" for ports). The error
+// is USAGE, naming the argument.
 func CheckArgs(t Tool, args map[string]any) error {
-	return checkArgs(t.Name, t.InputSchema, args)
+	if c := t.Decl.CreateName; t.Decl.Embedded && c.rule == "" {
+		// Report the name defect before the stricter module decoder
+		// turns a control character into a generic JSON failure.
+		if err := c.checkPlain(args); err != nil {
+			return err
+		}
+	}
+	if t.Decl.External && args != nil && (t.Decl.Op == nil || t.Decl.Op.Kind != "") {
+		// Enforce the combined size after merging CLI inputs as well.
+		raw, err := json.Marshal(args)
+		if err != nil {
+			return clierrors.New(clierrors.CodeUsage, i18n.T("Invalid module arguments", "Некорректные аргументы модуля"), "")
+		}
+		if err := t.CheckExternalSource(raw); err != nil {
+			return err
+		}
+	}
+	return checkArgs(t, args)
 }
 
 // CheckUUIDArg validates an explicitly given UUID argument (such as the CLI's
@@ -92,8 +126,7 @@ func declareLegacyAliases(t *Tool) {
 // exclusiveGroups returns the mutually exclusive argument groups of tool
 // derived from its declaration: RequiredOneOf (excluding ArgAliases, where
 // blank values are reported before disagreement) plus optional ExclusiveArgs.
-func exclusiveGroups(tool string) [][]string {
-	d := decls[tool]
+func (d Decl) exclusiveGroups() [][]string {
 	var groups [][]string
 	for _, g := range d.RequiredOneOf {
 		if isAliasGroup(d.ArgAliases, g) {
@@ -119,12 +152,12 @@ func isAliasGroup(aliases [][]string, group []string) bool {
 // argument in the same group is also given as a non-empty string, so
 // checkedExclusiveArgs's "not both" refusal wins over ruleArg's empty-value
 // refusal.
-func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) bool {
+func (d Decl) deferredBlankToOneOf(args map[string]any, k string, v any) bool {
 	s, ok := v.(string)
 	if !ok || s == "" || strings.TrimSpace(s) != "" {
 		return false
 	}
-	for _, group := range exclusiveGroups(tool) {
+	for _, group := range d.exclusiveGroups() {
 		if !slices.Contains(group, k) {
 			continue
 		}
@@ -140,24 +173,32 @@ func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) boo
 	return false
 }
 
-func checkedExclusiveArgs(name string, next Handler) Handler {
-	if len(exclusiveGroups(name)) == 0 && len(decls[name].ArgAliases) == 0 &&
+// checkedExclusiveArgs refuses mutually exclusive arguments and disagreeing
+// alias pairs before reference resolution, project-ownership probes, and
+// handler execution (D132, R4-11), while running after checkedCreateName and
+// keeping evo tools call's tool-error JSON body on stdout.
+func checkedExclusiveArgs(t Tool, next Handler) Handler {
+	name := t.Name
+	if len(t.Decl.exclusiveGroups()) == 0 && len(t.Decl.ArgAliases) == 0 &&
 		name != "tg_create" && name != "dns_record_create" {
 		return next
 	}
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		if err := checkExclusiveStringArgs(name, args); err != nil {
+		if err := checkExclusiveStringArgs(t, args); err != nil {
 			return errResult(err), true
 		}
-		if err := checkPostRuleConflicts(name, args); err != nil {
+		if err := checkPostRuleConflicts(t, args); err != nil {
 			return errResult(err), true
 		}
 		return next(ctx, args)
 	}
 }
 
-func checkExclusiveStringArgs(tool string, args map[string]any) error {
-	for _, group := range exclusiveGroups(tool) {
+// checkExclusiveStringArgs refuses calls that pass two or more non-empty
+// strings in a mutually exclusive argument group of tool before ref
+// resolution and project-ownership probes (D132, R4-11).
+func checkExclusiveStringArgs(t Tool, args map[string]any) error {
+	for _, group := range t.Decl.exclusiveGroups() {
 		given := 0
 		for _, k := range group {
 			if s, ok := args[k].(string); ok && s != "" {
@@ -165,7 +206,7 @@ func checkExclusiveStringArgs(tool string, args map[string]any) error {
 			}
 		}
 		if given >= 2 {
-			return exclusiveConflictErr(tool, group)
+			return exclusiveConflictErr(t.Name, group)
 		}
 	}
 	return nil
@@ -193,15 +234,19 @@ func exclusiveConflictErr(tool string, group []string) error {
 	}
 }
 
-func checkPostRuleConflicts(tool string, args map[string]any) error {
-	for _, pair := range decls[tool].ArgAliases {
+// checkPostRuleConflicts checks alias disagreements and mixed string/array
+// exclusive arguments after ruleArg so blank IDs still report "empty value of
+// <arg>" first (REL-10, REL-11), while conflicts still fail before ref
+// resolution and project-ownership probes (0 HTTP).
+func checkPostRuleConflicts(t Tool, args map[string]any) error {
+	for _, pair := range t.Decl.ArgAliases {
 		if len(pair) == 2 {
 			if _, err := aliasArg(args, pair[0], pair[1]); err != nil {
 				return err
 			}
 		}
 	}
-	switch tool {
+	switch t.Name {
 	case "tg_create":
 		if raw, _ := args["targets"].([]any); len(raw) > 0 && stringArg(args, "vm_id") != "" {
 			return tgTargetNotBoth()
@@ -220,7 +265,8 @@ func LegacyArgTarget(tool, arg string) string {
 	return legacyArgAliases[tool][arg]
 }
 
-func checkArgs(name string, schema map[string]any, args map[string]any) error {
+func checkArgs(t Tool, args map[string]any) error {
+	name, schema := t.Name, t.InputSchema
 	props, _ := schema["properties"].(map[string]any)
 	propOf := func(k string) (map[string]any, bool) {
 		if p, ok := props[k].(map[string]any); ok {
@@ -256,6 +302,9 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 		if len(known) > 0 {
 			hint = i18n.Tf("%s takes: %s.", "Аргументы %s: %s.", name, strings.Join(known, ", "))
 		}
+		// Counted, not named: a name the caller sent may be a value in the
+		// wrong place, a secret included (Астра, #2386). The hint names
+		// the arguments the tool takes.
 		return clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("%d unknown argument(s)", "неизвестных аргументов: %d", unknown),
 			hint)
@@ -270,6 +319,19 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	for k, v := range args {
 		p, _ := propOf(k)
 		typ, _ := p["type"].(string)
+		if t.Decl.External && typ == "integer" {
+			n, ok := asInt(v)
+			if !ok || n < -9007199254740991 || n > 9007199254740991 {
+				return ruleErr(k, p, i18n.Tf("%s must be a safe integer", "%s должен быть целым числом в допустимом диапазоне", k))
+			}
+			if min, ok := asInt(p["minimum"]); ok && n < min {
+				return ruleErr(k, p, i18n.Tf("%s is below the minimum %d", "%s меньше минимума %d", k, min))
+			}
+			if max, ok := asInt(p["maximum"]); ok && n > max {
+				return ruleErr(k, p, i18n.Tf("%s is above the maximum %d", "%s больше максимума %d", k, max))
+			}
+			continue
+		}
 		if v != nil && !scalarOfType(typ, v) {
 			return clierrors.New(clierrors.CodeUsage,
 				i18n.Tf("%s must be %s, got %s", "%s должен быть %s, получено: %s", k, typeName(typ), ValueKind(v)),
@@ -279,7 +341,10 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	}
 	for k, v := range args {
 		p, _ := propOf(k)
-		if deferredBlankToOneOf(name, args, k, v) {
+		if t.Decl.External && p["type"] == "integer" {
+			continue
+		}
+		if t.Decl.deferredBlankToOneOf(args, k, v) {
 			continue
 		}
 		if err := ruleArg(k, p, v); err != nil {
@@ -288,6 +353,15 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	}
 	for k, v := range args {
 		p, _ := propOf(k)
+		if t.Decl.External {
+			if t.Decl.Op != nil && t.Decl.Op.Kind == "" {
+				continue
+			}
+			if err := checkExternalValue(k, p, v); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, ruled := p["minItems"]; ruled {
 			list, err := ruledList(k, p, v)
 			if err != nil {
@@ -309,7 +383,7 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 		}
 	}
 	var enabled string
-	for _, flag := range decls[name].ExclusiveFlags {
+	for _, flag := range t.Decl.ExclusiveFlags {
 		if !boolArg(args, flag, false) {
 			continue
 		}
@@ -321,6 +395,74 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 		enabled = flag
 	}
 	return nil
+}
+
+// External schemas have exact enums and no spelling corrections.
+func checkExternalValue(k string, p map[string]any, v any) error {
+	invalid := func() error {
+		return ruleErr(k, p, i18n.Tf("Invalid argument %s", "Некорректный аргумент %s", k))
+	}
+	switch p["type"] {
+	case "string":
+		s, _ := v.(string)
+		allowed := true
+		switch enum := p["enum"].(type) {
+		case []any:
+			allowed = slices.Contains(enum, any(s))
+		case []string:
+			allowed = slices.Contains(enum, s)
+		}
+		if !allowed {
+			return ruleErr(k, p, i18n.Tf("%s is not one of the allowed values", "%s не входит в список допустимых значений", k))
+		}
+		if n, ok := asInt(p["maxLength"]); ok && utf8.RuneCountInString(s) > n {
+			return invalid()
+		}
+	case "object":
+		if _, ok := v.(map[string]any); !ok {
+			return invalid()
+		}
+	case "array":
+		list, ok := v.([]any)
+		if !ok {
+			return invalid()
+		}
+		if n, ok := asInt(p["minItems"]); ok && len(list) < n {
+			return invalid()
+		}
+		if n, ok := asInt(p["maxItems"]); ok && len(list) > n {
+			return invalid()
+		}
+		item, _ := p["items"].(map[string]any)
+		for _, element := range list {
+			if _, ok := element.(string); !ok {
+				return invalid()
+			}
+			if err := ruleArg(k, item, element); err != nil {
+				return err
+			}
+			if err := checkExternalValue(k, item, element); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// asInt reads schema bounds and exact integer input without rounding JSON.
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), int64(int(n)) == n
+	case float64:
+		return int(n), float64(int(n)) == n
+	case json.Number:
+		i, err := strconv.Atoi(string(n))
+		return i, err == nil
+	}
+	return 0, false
 }
 
 // enumValue is s in the spelling of the enum of its schema p (any case,
@@ -339,13 +481,22 @@ func enumValue(k string, p map[string]any, s string) (string, error) {
 			return es, nil
 		}
 	}
+	// The value is not repeated: a secret given in the wrong place would
+	// reach the output before consent (#2437).
 	return "", clierrors.New(clierrors.CodeUsage,
 		i18n.Tf("%s: the value is not one of %s", "%s: значение не входит в список: %s", k, strings.Join(allowed, ", ")),
 		i18n.Tf("Pass %s as one of: %s.", "Допустимые значения %s: %s.", k, strings.Join(allowed, ", ")))
 }
 
+// ruledList is list argument k checked against its schema p, with every
+// value in the spelling of the items' enum, for a schema that declares
+// minItems. Such a list is a list of strings by the rules of its items (ruleArg, enumValue): not a list, an empty
+// one, an empty value in it are USAGE — never «not set» (D36; the filters
+// of lists by several values, release plan 1.9). The lists released
+// without minItems stay the handler's: it takes them in more than one
+// form (CheckArgs).
 func ruledList(k string, p map[string]any, v any) ([]any, error) {
-	min, _ := p["minItems"].(int)
+	min, _ := asInt(p["minItems"])
 	if v == nil {
 		return nil, nil
 	}
@@ -387,12 +538,28 @@ func ruledList(k string, p map[string]any, v any) ([]any, error) {
 	return out, nil
 }
 
+// ruleArg checks v against the static rules of its schema p (D36): the
+// minimum and maximum of a number, the 32-bit range of an integer that has
+// no narrower one, the format of a string — uuid (an id
+// the API takes only as a UUID; another form was a 400 that read as
+// API_ERROR, release audit L-15, or "already deleted" of a repeated delete,
+// D26), plan-id, stack-job-id (D132), and cidr. The handlers checked these
+// themselves, each in its own words (minIntArg, portArg, uuidArg,
+// checkedDelete). An explicitly passed empty string for an ID format
+// (uuid, plan-id, stack-job-id) is refused as "<arg> is empty" (D132), and
+// a non-empty whitespace string for a formatted argument is refused as
+// "empty value of <arg>" so empty or blank IDs never reach the cloud; an
+// omitted optional argument is absent from args and is not passed here.
 func ruleArg(k string, p map[string]any, v any) error {
 	if n, ok := numberValue(v); ok {
-		if min, ok := p["minimum"].(int); ok && n < float64(min) {
+		// The refusals name the argument and the bound, not the number: a
+		// secret given where a size goes would reach the output, a model
+		// and a log before consent (Астра #2576; the owner's rule of
+		// #2459).
+		if min, ok := asInt(p["minimum"]); ok && n < float64(min) {
 			return ruleErr(k, p, i18n.Tf("%s is below the minimum %d", "%s меньше минимума %d", k, min))
 		}
-		if max, ok := p["maximum"].(int); ok && n > float64(max) {
+		if max, ok := asInt(p["maximum"]); ok && n > float64(max) {
 			return ruleErr(k, p, i18n.Tf("%s is above the maximum %d", "%s больше максимума %d", k, max))
 		}
 		// An integer of no narrower rule still has the range of the
@@ -419,7 +586,10 @@ func ruleArg(k string, p map[string]any, v any) error {
 	if !ok {
 		return nil
 	}
-	if min, ok := p["minLength"].(int); ok && len(strings.TrimSpace(s)) < min {
+	if min, ok := asInt(p["minLength"]); ok && len(strings.TrimSpace(s)) < min {
+		if strings.TrimSpace(s) != "" {
+			return ruleErr(k, p, i18n.Tf("%s is shorter than %d characters", "Значение %s короче %d символов", k, min))
+		}
 		return ruleErr(k, p, i18n.Tf("%s is empty", "%s пустой", k),
 			i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))
@@ -443,6 +613,7 @@ func ruleArg(k string, p map[string]any, v any) error {
 				i18n.Tf("Pass a value or leave %s out.", "Передайте значение или не передавайте %s вовсе.", k))
 		}
 	}
+	// The refusals name the argument and the rule, not the value (#2437).
 	switch format {
 	case "uuid":
 		if !isUUID(s) {
@@ -464,6 +635,9 @@ func ruleArg(k string, p map[string]any, v any) error {
 	return nil
 }
 
+// ruleError is a USAGE refusal of a schema rule (D36). errAnswer is the
+// only place that turns Arg and Format into answer fields, so the CLI can
+// name its flag or positional without parsing the text (G130-35).
 type ruleError struct {
 	Arg, Format string
 	ce          *clierrors.CLIError
@@ -498,8 +672,15 @@ func (r *Registry) argRefused(tool, arg string, v any) bool {
 	return ruleArg(arg, p, v) != nil
 }
 
+// scopeArgs name where a call works: the project, the region, the zone.
+// An empty one moved the call to the project or the zone of the profile;
+// it is USAGE by the schema of every tool that takes one (D100), as the
+// flags of the CLI are since D89 (cli.scopeFlags).
 var scopeArgs = []string{"project_id", "region", "s3_region", "zone", "availability_zone_id"}
 
+// noEmptyValue declares that the string arguments of t named take no empty
+// value (minLength, D36): the one place a scope argument and a handler's
+// own filter get the rule a filter of the registry has (listFilter.prop).
 func noEmptyValue(t *Tool, names ...string) {
 	props, _ := t.InputSchema["properties"].(map[string]any)
 	for _, n := range names {
@@ -509,11 +690,19 @@ func noEmptyValue(t *Tool, names ...string) {
 	}
 }
 
+// withMinLength is p with no empty value (minLength, D36): an empty
+// string is refused USAGE before the call, not read as «not given» (D100).
+// The one place the rule is set: noEmptyValue sets it through here, and a
+// schema whose argument is neither a scope nor a filter (agent_skill's
+// group) declares it with it.
 func withMinLength(p map[string]any) map[string]any {
 	p["minLength"] = 1
 	return p
 }
 
+// manifestChoiceArgs are the optional choice fields inside a stack manifest
+// that follow the same no-empty-string rule as Decl.Choice on direct tools
+// (D100): omitted selects the default, while "" or whitespace is refused USAGE.
 var manifestChoiceArgs = []string{"flavor", "specification_id", "kms_key_id"}
 
 // emptyScopeField is the path of the first scope (scopeArgs) or choice
@@ -621,6 +810,8 @@ func typeName(typ string) string {
 	return "a " + typ
 }
 
+// ValueKind names the JSON type of v, never its value: an argument
+// may be a secret, and a refusal reaches a model and a log (Астра, #2241).
 func ValueKind(v any) string {
 	kind := i18n.T("a number", "число")
 	switch v.(type) {
@@ -636,6 +827,13 @@ func ValueKind(v any) string {
 	return kind
 }
 
+// manifestFree are the parts of the manifest of stack_plan free by their
+// meaning — a map whose keys the caller names, as labels or variables —
+// each with why; unknownFields does not look into them. Every other part
+// is closed: a field its type does not have is refused (D108; «Риск»,
+// conclusion 186, У4). The manifest has none today: each of its parts is a
+// struct of known fields (TestStackPlan_FreePartsOfTheManifestAreDeclared
+// holds every map of the type to a line here).
 var manifestFree = map[string]string{}
 
 // manifestField is a field of a struct of the manifest as JSON names it.
@@ -665,6 +863,9 @@ func manifestFields(rt reflect.Type) []manifestField {
 	return out
 }
 
+// unknownField is a field of a manifest its type does not have: its path,
+// the nearest field of its level, when one is near, and the level with its
+// fields (named once per level in the answer, «Риск», 186, У9).
 type unknownField struct {
 	Path    string `json:"path"`
 	Nearest string `json:"nearest,omitempty"`
@@ -672,6 +873,10 @@ type unknownField struct {
 	known   []string
 }
 
+// plainField is a name of a field a path gives as it is: one word of the
+// manifest's own form. Any other name is the caller's text, which a
+// manifest a cloned repository brings may make an instruction: quoted on
+// one line and cut (D108; «Риск», 186, У8).
 var plainField = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // fieldSegment is name k as a path names it.
@@ -685,6 +890,11 @@ func fieldSegment(k string) string {
 	return quoteCloud(k)
 }
 
+// unknownFields are the fields of v, a manifest as the caller gave it,
+// that the type rt does not have, in the order of their paths: the
+// decoding drops them, and a typo in a section or a limiting field would
+// plan a stack other than the one meant (D108). A name is matched as
+// encoding/json matches it — in any case (У5). path names v itself.
 func unknownFields(v any, rt reflect.Type, path string) []unknownField {
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()

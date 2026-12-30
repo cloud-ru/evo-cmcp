@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -16,12 +17,12 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/deploy"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deploy"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // User SSH access used to be a manual post-install step ("append their
@@ -36,6 +37,8 @@ import (
 
 const userKeysFile = "user_authorized_keys"
 
+// legacyUserKeysFile is the file's name before v1.0; it is read when the new
+// one is absent, until v2.0 (BACKLOG [10]).
 const legacyUserKeysFile = "captain_authorized_keys"
 
 // loadUserKeys returns the user public keys configured for auto-append and
@@ -61,6 +64,7 @@ type rejectedKeyLine struct {
 func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLine, name string) {
 	dir := config.DataDir(stateDir)
 	name = userKeysFile
+	// Its lines go to a VM: read as itself, never a link's target (R-67).
 	raw, err := config.ReadFileNoFollow(filepath.Join(dir, name))
 	if os.IsNotExist(err) {
 		name = legacyUserKeysFile
@@ -70,6 +74,8 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 		return nil, nil, userKeysFile
 	}
 	if err != nil {
+		// A link or another non-regular file is not read, and said: the
+		// person sees why no key of the file goes to the VM (Qwen on #1179).
 		return nil, []rejectedKeyLine{{why: i18n.T(
 			"the file is not a regular file (a symlink?): no key of it is read; delete it and put the keys in a file of its own",
 			"файл не является обычным файлом (символическая ссылка?): ключи из него не читаются; удалите его и поместите ключи в обычный файл",
@@ -153,6 +159,8 @@ func knownKeyType(word string) (string, bool) {
 	}
 }
 
+// userKeysHash is the hash of the keys deploy_apply appends, "" for none:
+// the plan keeps it (R-68).
 func userKeysHash(keys []string) string {
 	if len(keys) == 0 {
 		return ""
@@ -240,6 +248,8 @@ func appendUserKeys(ctx context.Context, host, login string, agentKeyPEM []byte,
 
 	script := userKeysScript(keys)
 
+	// Each retry says why the last attempt failed and which one comes, in
+	// the CLI and over MCP alike (CLAUDE.md §6, axis 2).
 	pp, _ := progressOf(ctx)
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
@@ -290,6 +300,15 @@ func userKeysScript(keys []string) string {
 // key against it instead of turning the check off.
 const knownHostsFile = "known_hosts"
 
+// deployKeySSH finishes SSH access to a new VM at ip made with the agent's
+// deploy key (deploy_apply, provision): it returns the ssh command that logs
+// in as login with that key, checking the host key against the project's
+// known_hosts (accept-new records it on the first connection), and makes
+// that file trust hostKey for ip and nothing else for it (pinHostKey; an
+// empty hostKey only drops an earlier VM's entry). warning is the sentence
+// for the answer when the file could not be updated; the command works
+// without it. A plain "ssh user@IP" tries ~/.ssh/id_* and is refused
+// (dogfood 1.2.1).
 func deployKeySSH(stateDir, login, ip, hostKey string) (command, warning string) {
 	dataDir := config.DataDir(stateDir)
 	keyPath := filepath.Join(dataDir, "id_ed25519")
@@ -334,6 +353,9 @@ func pinHostKey(path, host, key string) error {
 		return err
 	}
 	defer unlock()
+	// Read as itself: what is read is written back as a file of the
+	// project, so a link's target — a private key — must never be it
+	// («Риск», conclusion 66).
 	var keep []string
 	if data, err := config.ReadFileNoFollow(path); err == nil {
 		for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
@@ -352,6 +374,8 @@ func pinHostKey(path, host, key string) error {
 	if len(keep) > 0 {
 		out = strings.Join(keep, "\n") + "\n"
 	}
+	// Rewritten whole: the rename replaces a link committed in a cloned
+	// .evo/ instead of writing its target (R-67).
 	return config.WriteFileAtomic(path, []byte(out), 0o600)
 }
 

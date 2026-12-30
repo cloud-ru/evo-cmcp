@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package vpc is a client for the Cloud.ru Evolution VPC API
@@ -23,10 +24,10 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 const defaultBaseURL = "https://vpc.api.cloud.ru"
@@ -111,6 +112,8 @@ func (c *Client) apiError(status int, body []byte) error {
 	}
 	ce := clierrors.CloudWithExtra("vpc", status, msg, c.token)
 	if status == http.StatusNotFound {
+		// A VPC, route or operation that does not exist: NOT_FOUND (exit 4),
+		// not API_ERROR (release audit, L-15).
 		return clierrors.Wrap(clierrors.CodeNotFound, ce.Error(),
 			i18n.T("Check the id: vpc_list lists the VPCs, vpc_routes the routes of one.", "Проверьте id: VPC — в выводе vpc_list, маршруты VPC — в выводе vpc_routes."), ce)
 	}

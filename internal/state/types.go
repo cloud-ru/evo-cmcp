@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package state
@@ -9,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/config"
 )
 
 // DeploymentRecord is the persisted form of a deployment.
@@ -48,6 +49,11 @@ type DeploymentRecord struct {
 	// a re-run of deploy work there, whatever project the config now names.
 	// Empty in records from before this field existed.
 	ProjectID string `json:"project_id,omitempty"`
+	// CreatedBy is the key that made the record. Cloud.ru answers 404 for
+	// a VM a key does not see, as for one that is gone: under another key a
+	// 404 proves nothing, and destroy keeps the record and the floating IP
+	// (release plan 1.8, L3; «Риск», conclusion 43). Nil in records from
+	// before 1.8.
 	CreatedBy *Maker `json:"created_by,omitempty"`
 	VMFlavor  string `json:"vm_flavor"`
 	Region    string `json:"region"`
@@ -55,15 +61,33 @@ type DeploymentRecord struct {
 	// zone (Region, a UUID) and flavor (VMFlavor, a UUID when sizing
 	// picked it) by: destroy and status show them next to the IDs. Empty
 	// in records from before v1.0.1; those commands then look them up.
-	VMName                string `json:"vm_name,omitempty"`
-	ZoneName              string `json:"zone_name,omitempty"`
-	FlavorName            string `json:"flavor_name,omitempty"`
-	Status                string `json:"status"` // creating, provisioned, deploying, running, error, ssh_timeout, ssh_auth_failed, ssh_host_key_changed, ssh_host_key_unsupported, docker_failed, upload_failed, compose_failed, destroying, destroyed
-	ComposeHash           string `json:"compose_hash"`
-	DeployedHash          string `json:"deployed_hash,omitempty"`
-	Source                string `json:"source,omitempty"`
-	PlanID                string `json:"plan_id,omitempty"`
-	Cidr                  string `json:"cidr,omitempty"`
+	VMName      string `json:"vm_name,omitempty"`
+	ZoneName    string `json:"zone_name,omitempty"`
+	FlavorName  string `json:"flavor_name,omitempty"`
+	Status      string `json:"status"` // creating, provisioned, deploying, running, error, ssh_timeout, ssh_auth_failed, ssh_host_key_changed, ssh_host_key_unsupported, docker_failed, upload_failed, compose_failed, destroying, destroyed
+	ComposeHash string `json:"compose_hash"`
+	// DeployedHash is the hash of the compose file whose 'docker compose
+	// up' finished on the VM, written with "running" after it. ComposeHash
+	// is written before SSH, so a deploy cut on the way leaves it ahead of
+	// the VM (cloud-e2e 194, 1.8.1). Empty in records from before 1.8.1.
+	DeployedHash string `json:"deployed_hash,omitempty"`
+	// Source is what made the record: "provision" for a VM of evo vm
+	// create, which deploy does not update (D62); "deploy_apply" for a VM
+	// of a deploy plan (D82, from 1.8); empty for deploy, and for
+	// deploy_apply before 1.8 and every record before 1.6.
+	Source string `json:"source,omitempty"`
+	// PlanID is the deploy plan a deploy_apply record was made by: the way
+	// on of an unfinished one is deploy_apply with it (D82). Empty in
+	// records of other sources and from before 1.8.
+	PlanID string `json:"plan_id,omitempty"`
+	// Cidr is the source deploy opened the record's ports from
+	// (sgrules.Source): the repeat of an unfinished deploy opens the
+	// missing ones from it, not wider (D82). Empty in records from before
+	// 1.8.
+	Cidr string `json:"cidr,omitempty"`
+	// ComposePath is the absolute path of the compose file the deployment
+	// runs: deploy of another one refuses to send it to this VM (D62).
+	// Empty in records from before 1.6.
 	ComposePath           string `json:"compose_path,omitempty"`
 	SSHUser               string `json:"ssh_user,omitempty"`
 	SSHKeyFingerprint     string `json:"ssh_key_fingerprint,omitempty"`
@@ -91,10 +115,14 @@ type DeploymentRecord struct {
 	// PortsAlreadyOpen are ports ("80/tcp") a rule this deployment did not
 	// create already opened when deploy came to them: deploy created and
 	// recorded none, and destroy says it leaves them.
-	PortsAlreadyOpen []string  `json:"ports_already_open,omitempty"`
-	SSHWait          *SSHWait  `json:"ssh_wait,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	PortsAlreadyOpen []string `json:"ports_already_open,omitempty"`
+	// SSHWait is the wait for SSH a bound of deploy ended (D80): the next
+	// deploy goes on with it, so the wait ends after its limit of attempts
+	// and says why past its first minutes, as one call of the CLI does.
+	// Nil once SSH answered or the wait ended.
+	SSHWait   *SSHWait  `json:"ssh_wait,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 
 	vmAccessID                   string
 	vmAccessIntent               string

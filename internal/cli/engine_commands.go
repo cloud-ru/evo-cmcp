@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -13,13 +14,13 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // The engine commands — evo deploy, status, logs, destroy, list-zones,
@@ -31,6 +32,12 @@ import (
 // consent at the engine's gate, the table of status, the error as the
 // engine gave it, doctor's checks of this machine.
 
+// engineCommand is one engine command: the tool it calls, the tool argument
+// each of its flags gives (Flags), the flags that give none (CLIOnly) and
+// the arguments it has no flag for (Omit), each with the reason. Alias,
+// when set, says why the command is a second command of its tool: the
+// tool's own command is the one its CLISpec names. TestParity_EngineCommands
+// keeps the table, the commands and the schemas in step.
 type engineCommand struct {
 	Path    string
 	Tool    string
@@ -52,7 +59,7 @@ var engineCommands = []engineCommand{
 		Flags: map[string]string{"no-refresh": "refresh"}},
 	{Path: "evo logs", Tool: "logs",
 		Flags:   map[string]string{"service": "service", "tail": "tail"},
-		CLIOnly: map[string]string{"follow": "журнал потоком до Ctrl-C: потоковых ответов в MCP нет"}},
+		CLIOnly: map[string]string{"follow": "журнал потоком до Ctrl-C: потоковых ответов в MCP нет (spec.md, не-цели; Q7)"}},
 	{Path: "evo destroy", Tool: "destroy",
 		Alias:   "удаляет ВМ развёртывания этого каталога (destroy без vm_id и name); ВМ по ID или имени удаляет evo vm delete",
 		CLIOnly: map[string]string{"force": "устаревший синоним --yes, скрыт из справки; удаляется в v2.0"},
@@ -66,7 +73,8 @@ var engineCommands = []engineCommand{
 		Alias: "алиас evo org projects; до v2.0 ответ Organization API с ошибкой — пометка, а не ошибка, как с v1.0"},
 	{Path: "evo whoami", Tool: "whoami"},
 	{Path: "evo agent skill", Tool: "agent_skill",
-		Flags:   map[string]string{"group": "group"},
+		Flags: map[string]string{"group": "group"},
+		// «Риск», conclusion 160.
 		CLIOnly: map[string]string{"read-only": "правила скилла для сервера --read-only: текст без --group — правила для агента с терминалом, у инструмента его нет"}},
 	{Path: "evo doctor", Tool: "doctor"},
 	{Path: "evo history", Tool: "history", Flags: map[string]string{"since": "since", "project-id": "project_id", "check": "check"}},
@@ -93,6 +101,8 @@ func engineCommandOf(tool string) (engineCommand, bool) {
 	return engineCommand{}, false
 }
 
+// engineCmd marks cmd as the command of the engine tool: the annotation of
+// the trees, for TestParity_CommandsAndTools.
 func engineCmd(cmd *cobra.Command, tool string) *cobra.Command {
 	if cmd.Annotations == nil {
 		cmd.Annotations = map[string]string{}
@@ -160,6 +170,9 @@ func renderUpdatedPreview(w io.Writer, tool string, resp map[string]any) {
 	}
 }
 
+// cliMissingBootImageHint replaces the engine's MCP-safe boot-image argument
+// hint with the CLI --image flag hint for human CLI output (without --json),
+// preserving the argument name in --json and MCP (D48).
 func cliMissingBootImageHint(err error, text string) error {
 	if flagJSON {
 		return err
@@ -196,6 +209,12 @@ type interruptedVMError struct {
 
 func (e *interruptedVMError) Unwrap() error { return e.error }
 
+// withAnswerDetails is err, the engine's error of the command, with what
+// the tool's answer text adds to it: access_denied and http_status — a
+// refusal of rights says so as the answer of any other command does
+// (toolError, answerDetails) — and the fields the answer marks untrusted,
+// with the marker (_untrusted): the workload's words stay marked in --json
+// as over MCP (#558: the last lines of docker compose up).
 func withAnswerDetails(err error, text, tool string) error {
 	m := parseObject(text)
 	var keys []string
@@ -365,8 +384,8 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 		},
 	}
 
-	cmd.Flags().StringVarP(&composeFile, "compose-file", "f", "", i18n.T("Path to docker-compose file (default: docker-compose.yml)",
-		"Путь к compose-файлу (по умолчанию docker-compose.yml)"))
+	cmd.Flags().StringVarP(&composeFile, "compose-file", "f", "", i18n.T("Compose file path. Without a configured path, evo looks for a single compose.yml, compose.yaml, docker-compose.yml or docker-compose.yaml",
+		"Путь к Compose-файлу. Если путь не задан, evo ищет в текущем каталоге один из файлов compose.yml, compose.yaml, docker-compose.yml или docker-compose.yaml"))
 	cmd.Flags().StringVar(&flavor, "flavor", "", i18n.T("VM flavor (default: auto)", "Flavor ВМ (по умолчанию auto — подбор по сервисам)"))
 	cmd.Flags().StringVar(&region, "region", "", i18n.T("Availability zone: a name such as ru.AZ-2 or its UUID (evo vm zones)", "Зона доступности: имя (например, ru.AZ-2) или UUID (evo vm zones)"))
 	cmd.Flags().StringVar(&projectID, "project-id", "", i18n.T("Cloud.ru project UUID", "UUID проекта Cloud.ru"))
@@ -387,6 +406,10 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 		"Код подтверждения обновлённого выбора floating IP из прошлого предпросмотра"))
 	_ = cmd.PersistentFlags().MarkHidden("confirm-preview")
 
+	// evo deploy is an action and the group of the deploy wizard (plan,
+	// apply, list: the trees add them) at once (spec.md R7): an argument
+	// that is no subcommand ('evo deploy pln') is "unknown command", as it
+	// was with cobra.NoArgs, now with a suggestion.
 	cmd.SuggestionsMinimumDistance = 2
 	cmd.Args = unknownSubcommand
 
@@ -705,6 +728,11 @@ func newProjectListCmd() *cobra.Command {
 			switch {
 			case err == nil:
 			case tools.OrganizationAnswered(c.Err):
+				// The Organization API answered with an error: since v1.0
+				// this command takes any such answer as "the key cannot
+				// list projects" — a note and the active project, exit 0
+				// (QA r3 C3); org_projects does so for 400, 403 and 404.
+				// So until v2.0.
 				cfg, cerr := resolveConfig(printer, scopeOverrides())
 				if cerr != nil {
 					return cerr

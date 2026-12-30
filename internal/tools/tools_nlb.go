@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,11 +11,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/nlb"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/nlb"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // pickVMInterface returns a VM's network interface to use as an NLB
@@ -198,6 +199,10 @@ func tgTargetNotBoth() error {
 			"vm_id — одна цель; targets — массив {id[, interface_id]} для нескольких."))
 }
 
+// tgTargetArgs checks the targets of tg_create before the cloud: vm_id or
+// targets, not both (the description offers one or the other; both were
+// merged without a word), and no id of only spaces — " " was sent as a VM
+// id, and an id of "" in targets was dropped (release audit, REL-11).
 func tgTargetArgs(args map[string]any) error {
 	if err := blankArgs(args, "vm_id", "interface_id"); err != nil {
 		return err
@@ -247,6 +252,15 @@ func (s *Registry) planTgCreate(ctx context.Context, args map[string]any) (*Plan
 	if id, st, ok := takenName(existing, name); ok {
 		return answered(nameTakenResult(i18n.T("target group", "целевая группа"), name, id, st, "tg_list")), nil
 	}
+	// Each target VM is read: its name goes to the preview (the person
+	// agrees to which VMs take the traffic, audit cli-ids-1.6, §3.2), and
+	// interface_id is resolved when the caller only gave vm_id — the
+	// agent has no standalone tool to fetch a VM's network interface, and
+	// without this it flails (ssh/raw API). NLB targets need the VM's
+	// regular VPC-subnet interface; GetVMDetail returns it.
+	// The type of each interface resolved: the preview names it (D54 before
+	// the probe P41, FB15-21) — a direct_ip interface is a public VM's, not
+	// the private target a balancer needs; the body does not carry it.
 	named := make([]map[string]any, 0, len(specs))
 	ifaceTypes := map[string]any{}
 	for i, sp := range specs {
@@ -281,7 +295,7 @@ func (s *Registry) planTgCreate(ctx context.Context, args map[string]any) (*Plan
 		"targets": specs,
 		"preview": tgPreview(name, named, ifaceTypes),
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{"project_id": cli.ProjectID(), "name": name, "target_vm_specs": specs}
 		op, err := cli.CreateTargetGroup(ctx, body)
 		if err != nil || op.ID == "" {
@@ -319,6 +333,10 @@ func (s *Registry) planTgDelete(ctx context.Context, args map[string]any) (*Plan
 
 // --- Load balancer create/delete ---
 
+// planLbCreate plans the create of a load balancer (gate.go). The preview
+// names the target group and the VPC by name as well as by id: the group
+// is read before the question, and the person agrees to what the
+// balancer serves (audit cli-ids-1.6, §3.2).
 func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	name := stringArg(args, "name")
 	tgID := stringArg(args, "target_group_id")
@@ -340,6 +358,8 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 	if err != nil {
 		return nil, err
 	}
+	// A second balancer of the same name is a second bill: refused before
+	// the consent, as every other create (DECISIONS D21).
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		return namedResources(cli.ListNLB(ctx))
 	}
@@ -360,6 +380,8 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 	tgVPC, _ := tg["vpc_id"].(string)
 	vpcID := stringArg(args, "vpc_id")
 	if vpcID != "" && tgVPC != "" && vpcID != tgVPC {
+		// The balancer shares its target group's VPC (release audit
+		// re-run, N-01).
 		return nil, clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.Tf("target group %s is in VPC %s, not in vpc_id %s; nothing was created", "целевая группа %s в VPC %s, а не в vpc_id %s; ничего не создано", tgID, quoteCloud(tgVPC), vpcID),
 			i18n.T("Omit vpc_id (the balancer takes its target group's VPC) or pass a target group of that VPC.", "Не указывайте vpc_id (балансировщик возьмёт VPC целевой группы) или передайте целевую группу этой VPC."))
@@ -412,7 +434,7 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 		"listener": fmt.Sprintf("%d→%d", port, targetPort), "target_port": targetPort,
 		"rule_name": "rule-" + name, "listener_name": fmt.Sprintf("lst-%d", port),
 		"health_check_port": hcPort,
-		"subnet_id":         subnetID, "zone": firstNonEmptyStr(zone.Name, zone.ID), "external": external,
+		"zone_id":           zone.ID, "subnet_id": subnetID, "zone": firstNonEmptyStr(zone.Name, zone.ID), "external": external,
 		"health_check": healthCheck,
 	}
 	if subnetName != "" {
@@ -434,7 +456,7 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 	if len(warnings) > 0 {
 		out["warnings"] = warnings
 	}
-	return &Plan{Preview: out, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), createRequest: body, Preview: out, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.CreateNLB(ctx, body)
 		if err != nil || op.ID == "" {
 			if err == nil {
@@ -467,6 +489,16 @@ func (s *Registry) vpcName(ctx context.Context, id string) string {
 	return name
 }
 
+// lbZoneAndSubnet picks the zone the balancer serves and its subnet there.
+// Zone: the 'zone' argument (name or UUID), else the zone of subnet_id,
+// else the zone of the target group's VMs, else the configured region; none
+// is USAGE before any create. Subnet: subnet_id as given (of that zone),
+// else the zone's main subnet of the balancer's VPC. Without a zone in the
+// configuration the request went with an empty availability_zone_specs[0]
+// (API 400), and the subnet was the project's first one, of any zone and
+// VPC (release audit, L-26).
+// lbZoneAndSubnet's subnet name is the one the list of the project's
+// subnets gives (Линия CLI): read here, not again.
 func lbZoneAndSubnet(ctx context.Context, eng *engine.Engine, args, tg map[string]any, vpcID string) (provision.AvailabilityZone, string, string, []string, error) {
 	var none provision.AvailabilityZone
 	zones, err := eng.Cloud.ListAvailabilityZones(ctx)
@@ -532,6 +564,7 @@ func lbZoneAndSubnet(ctx context.Context, eng *engine.Engine, args, tg map[strin
 			if zone == nil {
 				zone, from = z, "target group"
 			}
+			// The zones are the cloud's: quoted (Астра #2350).
 			if n := quoteCloud(firstNonEmptyStr(z.Name, z.ID)); !slices.Contains(tzones, n) {
 				tzones = append(tzones, n)
 			}
@@ -554,6 +587,8 @@ func lbZoneAndSubnet(ctx context.Context, eng *engine.Engine, args, tg map[strin
 	}
 
 	if subnet != nil {
+		// A subnet of another VPC went to the API as is and got a 400
+		// without the field (Grok review of PR #89, the class of L-26).
 		if subnet.VPCID != "" && vpcID != "" && subnet.VPCID != vpcID {
 			return none, "", "", nil, clierrors.New(clierrors.CodeConfigInvalid,
 				i18n.Tf("subnet %s is not in VPC %s of the balancer; nothing was created", "подсеть %s не в VPC %s балансировщика; ничего не создано", subnetID, quoteCloud(vpcID)),
@@ -575,6 +610,8 @@ func lbZoneAndSubnet(ctx context.Context, eng *engine.Engine, args, tg map[strin
 	i := provision.PickSubnet(inVPC, zone.ID, zone.Name)
 	if i < 0 {
 		return none, "", "", nil, clierrors.New(clierrors.CodeConfigInvalid,
+			// The name of the zone is the catalogue's (Астра #2324); the
+			// Russian text names the zone first.
 			i18n.Tf("no subnet of VPC %[1]s in zone %[2]s for the balancer; nothing was created", "в зоне %[2]s нет подсети VPC %[1]s для балансировщика; ничего не создано",
 				quoteCloud(vpcID), quoteCloud(firstNonEmptyStr(zone.Name, zone.ID))),
 			i18n.T("Pass subnet_id (list: list_subnets) of a subnet in that zone and VPC, or another zone; ",

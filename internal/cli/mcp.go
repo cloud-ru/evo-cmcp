@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,18 +23,19 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/journal"
-	clog "github.com/cloud-ru/evo-cmcp/internal/log"
-	"github.com/cloud-ru/evo-cmcp/internal/mcp"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
-	"github.com/cloud-ru/evo-cmcp/internal/updatecheck"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/journal"
+	clog "github.com/shatim-ops/evo-cli/internal/log"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/updatecheck"
 )
 
 // envBearerToken holds the token clients must present in HTTP mode. It is
@@ -62,6 +65,9 @@ func newMCPCmd() *cobra.Command {
 		Long: i18n.T(mcpHelpEN, mcpHelpRU),
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if isHelpValue(httpAddr) {
+				return cmd.Help()
+			}
 			if flagDryRun {
 				return clerrors.New(clerrors.CodeUsage,
 					i18n.T("evo mcp does not support --dry-run.", "Команда evo mcp не поддерживает --dry-run."),
@@ -86,7 +92,7 @@ func newMCPCmd() *cobra.Command {
 		"Не выполнять вызовы, которым нужно согласие человека (изменения в облаке, секреты), и не отдавать секреты — в любом транспорте: граница прав для агента без присмотра"))
 	cmd.Flags().StringSliceVar(&toolsets, "toolsets", nil, i18n.T("Advertise only these tool groups (comma-separated, e.g. deploy,vm,vpc; see 'evo tools list'). Default: all. Saves the agent's context; not a permission boundary",
 		"Показывать агенту только эти группы инструментов (через запятую, например deploy,vm,vpc; группы — в 'evo tools list'). По умолчанию все. Экономит контекст агента; это не ограничение прав"))
-	noEmptyValue(cmd.Flags(), "allow-project", "toolsets")
+	noEmptyValue(cmd.Flags(), "http", "allow-project", "toolsets")
 	cmd.AddCommand(newMCPHealthcheckCmd())
 	return cmd
 }
@@ -108,6 +114,15 @@ func parseAllowedProjects(values []string) ([]string, error) {
 	return ids, nil
 }
 
+// The same boundary applies when starting the server and setting up a client.
+const readOnlyWarningEN = `--read-only limits only the MCP server. An agent running evo in a terminal
+with the same key can still make changes. For an unattended agent, use a key
+whose service account has only a viewer role.`
+
+const readOnlyWarningRU = `--read-only ограничивает только MCP-сервер. Агент может изменить ресурсы
+через консольную утилиту evo с тем же ключом. Для агента без присмотра
+используйте ключ сервисного аккаунта только с ролью наблюдателя.`
+
 const mcpHelpEN = `Run evo as a Model Context Protocol server.
 
 The server exposes the evo tools (VMs, disks, networks, Kubernetes,
@@ -119,6 +134,12 @@ human-readable output is suppressed (stdout is reserved for the protocol).
 SIGINT/SIGTERM and notifications/cancelled cancel running tool calls;
 closing stdin does not (calls already sent finish and are answered). Add it to Claude Code with:
   claude mcp add --transport stdio --scope project evo -- evo mcp
+
+Experimental --modules DIR requires an explicit --toolsets <group> over stdio.
+H18 forbids --modules and --module-token-source with --http.
+HTTP excludes embedded gateway groups even with --toolsets all and --read-only.
+Over stdio, file and env tokens require an explicit selection without all
+or embedded groups.
 
 With --http ADDR it serves the MCP Streamable HTTP transport on
 http://ADDR/mcp (and an unauthenticated liveness probe on /healthz):
@@ -146,7 +167,7 @@ notifications/cancelled, and when the server stops; there is no timeout. One log
 status, duration; never the arguments) goes to stderr.
 
 Cloud.ru credentials and project parameters are the server's own, resolved
-exactly as for the regular CLI commands (environment, profile from
+exactly as for other evo commands (environment, profile from
 'evo configure', .evo.yaml); clients never send them.
 
 Projects: deploy and provision accept a project_id argument, so with a key
@@ -166,7 +187,9 @@ credential fields masked), over stdio and HTTP alike. Tools every call of
 which needs consent are left out of tools/list; k8s_kubectl and k8s_helm
 keep their reads. Use it for an agent nobody watches: such an agent sets
 confirmed=true itself, so the gate of a tool does not stop it, and
---toolsets limits only what it is shown.`
+--toolsets limits only what it is shown.
+
+` + readOnlyWarningEN
 
 const mcpHelpRU = `Запустить evo как сервер Model Context Protocol.
 
@@ -179,6 +202,12 @@ const mcpHelpRU = `Запустить evo как сервер Model Context Prot
 notifications/cancelled отменяют выполняемые вызовы; закрытие stdin — нет
 (уже отправленные вызовы доработают и получат ответ). Подключение к Claude Code:
   claude mcp add --transport stdio --scope project evo -- evo mcp
+
+Экспериментальный --modules DIR работает по stdio с явным --toolsets <группа>.
+По правилу H18 флаги --modules и --module-token-source запрещены с --http.
+По HTTP встроенные группы шлюза недоступны даже с --toolsets all и --read-only.
+По stdio с токенами file и env укажите группы явно, без all и встроенных
+групп шлюза.
 
 С --http ADDR сервер работает по MCP Streamable HTTP на http://ADDR/mcp
 (и отвечает на проверку живости без аутентификации на /healthz):
@@ -228,7 +257,56 @@ cert_private_key), и не отдаёт секреты (ни токена кла
 Инструментов, которым согласие нужно всегда, нет в tools/list; у k8s_kubectl
 и k8s_helm остаются чтения. Это режим для агента без присмотра: такой агент
 сам ставит confirmed=true, и гейт инструмента его не остановит, а --toolsets
-ограничивает только то, что ему показано.`
+ограничивает только то, что ему показано.
+
+` + readOnlyWarningRU
+
+// A string flag consumes the next argument even when it is a help flag.
+func isHelpValue(v string) bool {
+	return v == "--help" || v == "-h" || strings.HasPrefix(v, "--help=")
+}
+
+// Reject module flags before any HTTP authentication, listener or catalog I/O.
+func checkHTTPModules(cmd *cobra.Command) error {
+	flags := cmd.Flags()
+	httpAddr, _ := flags.GetString("http")
+	if httpAddr == "" || isHelpValue(httpAddr) {
+		return nil
+	}
+	if flags.Changed("modules") || flags.Changed("module-token-source") {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("H18: --http does not allow --modules or --module-token-source", "H18: с --http нельзя использовать --modules и --module-token-source"), "")
+	}
+	groups, _ := flags.GetStringSlice("toolsets")
+	return checkHTTPGroups(groups)
+}
+
+// Check the raw selection before parsing can fold "all,group" into "all".
+func checkHTTPGroups(groups []string) error {
+	if selectsEmbedded(groups) {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("H18: embedded gateway groups are disabled over HTTP, including --read-only.",
+			"H18: встроенные группы шлюза отключены по HTTP, в том числе с --read-only."),
+			i18n.T("Use MCP stdio or select other groups.", "Используйте MCP по stdio или выберите другие группы."))
+	}
+	return nil
+}
+
+func embeddedGroups() []string {
+	return slices.DeleteFunc(tools.Groups(), func(g string) bool { return !gateway.IsEmbedded(g) })
+}
+
+// Keep only explicitly requested built-ins. An empty selection would
+// enable all built-ins, so callers must reject it.
+func builtinToolsets(groups []string) []string {
+	known := tools.Groups()
+	var selected []string
+	for _, group := range groups {
+		g := strings.ToLower(strings.TrimSpace(group))
+		if g == "all" || slices.Contains(known, g) {
+			selected = append(selected, g)
+		}
+	}
+	return selected
+}
 
 // runMCP validates the transport flags and serves. The process speaks
 // English from its first check: the engine's progress captured into tool
@@ -244,14 +322,55 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 				"--read-only не отдаёт секреты: с --allow-secret-export он несовместим"),
 			i18n.T("Drop one of the two flags.", "Уберите один из двух флагов."))
 	}
-	srv := newMCPServer(allowProjects)
-	attachMCPUpdateCheck(cmd.Context(), srv)
-	if err := srv.SetToolsets(toolsets); err != nil {
-		return clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
-			i18n.T("Groups are listed by 'evo tools list'.", "Группы — в выводе 'evo tools list'."), err)
+	var snapshot gateway.Result
+	var reads []tools.ExternalRead
+	// Defer all module I/O until Cobra has selected stdio. A built-in-only
+	// selection (including all) needs no catalog.
+	if httpAddr == "" && cmd.Flags().Changed("modules") {
+		if _, err := tools.ParseToolsets(toolsets); err != nil {
+			// An empty item is a syntax error, never an external group.
+			if slices.ContainsFunc(toolsets, func(g string) bool { return strings.TrimSpace(g) == "" }) {
+				return clerrors.New(clerrors.CodeUsage, i18n.T("--toolsets contains an empty group", "в --toolsets указана пустая группа"), "")
+			}
+			dir, _ := cmd.Flags().GetString("modules")
+			source, _ := cmd.Flags().GetString("module-token-source")
+			snapshot, reads, err = (moduleOptions{dir, source}).load(cmd.Root())
+			if err != nil {
+				failure := moduleLoadError(err)
+				if failure.Code == clerrors.CodeUsage {
+					return failure
+				}
+				toolsets = builtinToolsets(toolsets)
+				if len(toolsets) == 0 {
+					return failure
+				}
+				fmt.Fprintln(cmd.ErrOrStderr(), "modules disabled:", failure.Message)
+				snapshot, reads = gateway.Result{}, nil
+			}
+			for _, r := range snapshot.Rejected {
+				name := r.Module
+				if name == "" {
+					name = "<unknown>"
+				}
+				fmt.Fprintf(cmd.ErrOrStderr(), "module rejected: %s (%s); run evo doctor --modules\n", name, r.Cause)
+			}
+		}
 	}
-	if readOnly {
-		srv.SetReadOnly()
+	srv, err := moduleServer(allowProjects, reads)
+	if err != nil {
+		return err
+	}
+	if httpAddr != "" {
+		srv.DisableHTTPModules()
+		if includesAll(toolsets) {
+			groups := embeddedGroups()
+			clog.New(cmd.ErrOrStderr(), flagVerbose).Warn(i18n.Tf(
+				"H18: HTTP excludes embedded gateway groups (%s), including in read-only mode.",
+				"H18: по HTTP недоступны встроенные группы шлюза (%s), даже в режиме чтения.", strings.Join(groups, ", ")))
+		}
+	}
+	if err := configureMCPToolsets(srv, readOnly, toolsets); err != nil {
+		return err
 	}
 	if len(toolsets) == 0 {
 		// The stderr of both transports: over stdio it is no protocol
@@ -266,6 +385,15 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 					"--auth и --allow-secret-export действуют только для транспорта HTTP"),
 				i18n.T("Add --http ADDR, e.g. --http 127.0.0.1:8080", "Добавьте --http ADDR, например --http 127.0.0.1:8080"))
 		}
+		for _, mod := range snapshot.Modules {
+			for _, g := range toolsets {
+				if mod.Group == strings.ToLower(strings.TrimSpace(g)) {
+					fmt.Fprintln(cmd.ErrOrStderr(), moduleDetail(mod))
+					break
+				}
+			}
+		}
+		attachMCPUpdateCheck(cmd.Context(), srv)
 		journal.Begin(journal.SurfaceMCPStdio, currentVersion().Version)
 		return runMCPStdio(cmd.Context(), srv)
 	}
@@ -282,6 +410,7 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 		logger.Warn("no --allow-project: a client can pass project_id to deploy/provision and work in any project the key sees; " +
 			"limit it with --allow-project <UUID> or use a project-level key")
 	}
+	attachMCPUpdateCheck(cmd.Context(), srv)
 	journal.Begin(journal.SurfaceMCPHTTP, currentVersion().Version)
 	return srv.ListenAndServe(cmd.Context(), httpAddr, mcp.HTTPOptions{
 		BearerToken:       token,
@@ -290,6 +419,10 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 	}, nil)
 }
 
+// toolsetsWarning is the warning of evo mcp without --toolsets: every tool
+// goes to the client in every session, and its schemas cost the model's
+// context on each request (~30 thousand tokens a request in the LLM run of
+// Grok on 1.6.0).
 func toolsetsWarning(listed []mcp.Tool) string {
 	b, _ := json.Marshal(listed)
 	return fmt.Sprintf("no --toolsets: all %d tools (~%d KB of descriptions and schemas) go to the client in every session; "+
@@ -306,12 +439,44 @@ func newMCPServer(allowProjects []string) *mcp.Server {
 	policy := projectscope.New(allowProjects)
 	targets := startTargets(policy)
 	srv := mcp.New(mcpEngineFactory(policy, targets), version)
+	configureServer(srv, targets)
+	return srv
+}
+
+// Measure the external tool budget after hiding writes in read-only mode.
+func configureMCPToolsets(srv *mcp.Server, readOnly bool, toolsets []string) error {
+	if readOnly {
+		srv.SetReadOnly()
+	}
+	if err := srv.SetToolsets(toolsets); err != nil {
+		return clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
+			i18n.T("Groups are listed by 'evo tools list'.", "Группы — в выводе 'evo tools list'."), err)
+	}
+	return nil
+}
+
+func moduleServer(allowProjects []string, reads []tools.ExternalRead) (*mcp.Server, error) {
+	if len(reads) == 0 {
+		return newMCPServer(allowProjects), nil
+	}
+	policy := projectscope.New(allowProjects)
+	targets := &sessionTargets{policy: policy, modules: true}
+	targets.targets()
+	reg, err := tools.NewWithExternal(mcpEngineFactory(policy, targets), reads)
+	if err != nil {
+		return nil, err
+	}
+	srv := mcp.NewWithRegistry(reg, version)
+	configureServer(srv, targets)
+	return srv, nil
+}
+
+func configureServer(srv *mcp.Server, targets *sessionTargets) {
 	declareStateDir(srv)
 	srv.SetConfigNote(targets.note)
-	if policy.Bound() {
-		srv.SetProjectPolicy(policy)
+	if targets.policy.Bound() {
+		srv.SetProjectPolicy(targets.policy)
 	}
-	return srv
 }
 
 // attachMCPUpdateCheck reads the local update cache synchronously before the
@@ -357,10 +522,20 @@ func attachMCPUpdateCheck(ctx context.Context, srv *mcp.Server) {
 	})
 }
 
+// sessionTargets are the project and the zone of an evo mcp session
+// (findings ledger 1.8, № 3 and № 66; «Риск», conclusions 36 п. 4(а) and
+// 62): the configuration is read on every call — a rotated key needs no
+// restart — but a person editing the profile for their own CLI work does
+// not move a live agent session to another project or zone. They are
+// taken at the start, or at the first call that resolves the
+// configuration when there was none yet (a client started after evo agent
+// setup, before evo login). A call that names its own project_id or zone
+// keeps it.
 type sessionTargets struct {
 	policy          projectscope.Policy
 	mu              sync.Mutex
 	set             bool
+	modules         bool
 	project, region string
 }
 
@@ -371,7 +546,7 @@ func startTargets(policy projectscope.Policy) *sessionTargets {
 }
 
 // targets are the session's project and zone; ok is false while the
-// configuration has not resolved once with a key, and for no targets (nil).
+// configuration has not resolved (a key is optional for module sessions).
 func (t *sessionTargets) targets() (project, region string, ok bool) {
 	if t == nil {
 		return "", "", false
@@ -379,9 +554,9 @@ func (t *sessionTargets) targets() (project, region string, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.set {
-		// No key yet is no configuration of a session: nothing is taken.
-		cfg, err := configOf(scopeOverrides())
-		if err != nil || cfg.KeyID == "" {
+		// Module calls work without a cloud key. Pin their project at startup.
+		cfg, err := resolveProfile(scopeOverrides(), t.modules)
+		if err != nil || !t.modules && cfg.KeyID == "" {
 			return "", "", false
 		}
 		t.project, t.region, t.set = cfg.ProjectID, cfg.Region, true
@@ -410,7 +585,7 @@ func (t *sessionTargets) note() string {
 	if !ok {
 		return ""
 	}
-	cfg, err := configOf(scopeOverrides())
+	cfg, err := resolveProfile(scopeOverrides(), t.modules)
 	if err != nil {
 		return ""
 	}
@@ -466,7 +641,7 @@ func mcpEngineFactory(policy projectscope.Policy, targets *sessionTargets) func(
 		// The SSH key stays lazy here too: only the tools that
 		// reach a VM call EnsureSSHKey.
 		eng, err := buildEngine(overrides)
-		if err != nil && policy.Bound() {
+		if err != nil && policy.Bound() && !errors.Is(err, config.ErrProfileSettings) {
 			return nil, clerrors.Wrap(clerrors.Reason(err),
 				i18n.T("The server could not load its configuration.", "Серверу не удалось прочитать настройки."),
 				i18n.T("Ask the operator to check the profile, project settings and file permissions.", "Попросите оператора проверить профиль, настройки проекта и права файлов."), err)
@@ -501,6 +676,9 @@ func mcpEngineFactory(policy projectscope.Policy, targets *sessionTargets) func(
 	}
 }
 
+// checkAllowedProject refuses an engine for a project outside --allow-project
+// (QA P4). Every tool that reaches the cloud builds its engine through the
+// factory, so this covers project_id arguments and the server's own project.
 func checkAllowedProject(policy projectscope.Policy, project, explicit string) error {
 	if policy.Allows(project) {
 		return nil
@@ -521,6 +699,11 @@ func runMCPStdio(ctx context.Context, srv *mcp.Server) error {
 	return srv.RunContext(ctx, os.Stdin, os.Stdout)
 }
 
+// minBearerTokenLen is the shortest bearer token the HTTP server takes on
+// an address open to the network; on loopback a shorter one starts with a
+// warning (bearerTokenWarning). 32 random characters, as "openssl rand
+// -hex 32" gives 64 (security audit 19.10, SEC-9; D45: refused off
+// loopback since 1.3.1).
 const minBearerTokenLen = 32
 
 // bearerTokenWarning is the startup warning about a short bearer token, ""
@@ -539,6 +722,9 @@ func bearerTokenWarning(token string) string {
 func httpAuthToken(addr, mode, envToken string) (string, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
+		// Neither the address nor the parser's error (which quotes it) is
+		// repeated: the value may be anything typed, a secret included
+		// (#2353).
 		return "", clerrors.New(clerrors.CodeUsage, i18n.T("invalid --http address", "недопустимый адрес --http"),
 			i18n.T("Use HOST:PORT or :PORT, e.g. --http :8080 or --http 127.0.0.1:8080",
 				"Укажите ХОСТ:ПОРТ или :ПОРТ, например --http :8080 или --http 127.0.0.1:8080"))
@@ -554,8 +740,13 @@ func httpAuthToken(addr, mode, envToken string) (string, error) {
 					"Задайте в %s длинную случайную строку (например, openssl rand -hex 32) "+
 						"или используйте --auth none с адресом loopback (--http 127.0.0.1:8080)", envBearerToken))
 		}
+		// A short token guards a server every host of the network can
+		// reach: it does not start (D45). On loopback only this machine
+		// reaches it, and the warning says it.
 		if len(envToken) < minBearerTokenLen && !mcp.LoopbackHost(host) {
 			return "", clerrors.New(clerrors.CodeConfigInvalid,
+				// The address is not repeated: its host is any text typed
+				// (Астра, #2370).
 				i18n.Tf("%s is shorter than %d characters: the HTTP server on a non-loopback address does not start with it",
 					"%s короче %d символов: HTTP-сервер на адресе не loopback с ним не запускается", envBearerToken, minBearerTokenLen),
 				i18n.Tf("Set %s to a long random string (e.g. openssl rand -hex 32), or listen on a loopback address (--http 127.0.0.1:8080)",
@@ -565,6 +756,8 @@ func httpAuthToken(addr, mode, envToken string) (string, error) {
 	case authNone:
 		if !mcp.LoopbackHost(host) { // an empty host (":8080") is every interface
 			return "", clerrors.New(clerrors.CodeUsage,
+				// The address is not repeated: its host is any text typed
+				// (Астра, #2370).
 				i18n.T("--auth none is only allowed on a loopback address",
 					"--auth none допускается только на адресе loopback"),
 				i18n.T("Use --http 127.0.0.1:PORT for a local server, or --auth bearer with ",
@@ -573,15 +766,30 @@ func httpAuthToken(addr, mode, envToken string) (string, error) {
 		return "", nil
 	default:
 		return "", clerrors.New(clerrors.CodeUsage,
+			// The value is not repeated: a token typed into --auth by
+			// mistake would be printed (Астра, #2370).
 			i18n.T("unknown --auth value", "неизвестное значение --auth"),
 			i18n.T("Use --auth bearer or --auth none", "Допустимо --auth bearer или --auth none"))
 	}
 }
 
+// newMCPHealthcheckCmd is the Docker HEALTHCHECK of the image: the
+// distroless base has no shell or curl, so the binary probes itself.
+// healthTarget is the address a healthcheck probed as its answer and errors
+// name it: scheme, host and path, without the userinfo, the query and the
+// fragment, where a password or a token rides (Астра #2381).
 func healthTarget(u *neturl.URL) string {
 	return (&neturl.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
+// healthFailure is the error of a healthcheck's request: the class of the
+// failure and the address probed (healthTarget), never the text of the
+// error of net/http. That text may carry an address of its own — a
+// Location of a redirect that did not parse — into which the server may
+// copy the user, the password and the query of the request, encoded or
+// reordered; no list of replacements holds every form of them (Астра
+// #2381, #2511; «Риск», the condition of #2511). The error it wraps stays
+// in the chain: what reads the kind of a failure of the network reads it.
 type healthFailure struct {
 	err    error
 	target string
@@ -610,6 +818,10 @@ func newMCPHealthcheckCmd() *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Second)
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			// The parse error repeats the address, its password too; an
+			// address with no scheme of HTTP or no host turns the value
+			// into the scheme or the path of the request, which its error
+			// repeats as well: refused before the request («Риск», 368).
 			if err != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Host == "" {
 				return errors.New(i18n.T("healthcheck: the address is not a URL of http or https with a host",
 					"проверка состояния: адрес — не URL http или https с хостом"))
@@ -621,6 +833,9 @@ func newMCPHealthcheckCmd() *cobra.Command {
 			}
 			defer resp.Body.Close()
 			_, _ = io.Copy(io.Discard, resp.Body)
+			// The code alone: the reason phrase is the server's text, which
+			// may repeat the user, the password or the query of the
+			// request (Астра, #2381 reopened).
 			if resp.StatusCode != http.StatusOK {
 				return fmt.Errorf(i18n.T("healthcheck: %s answered HTTP %d", "проверка состояния: %s ответил HTTP %d"), target, resp.StatusCode)
 			}

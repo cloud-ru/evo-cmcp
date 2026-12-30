@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -10,12 +11,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // StatusOptions holds parameters for the status command.
@@ -102,6 +103,10 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 	if e.Auth == nil || e.Cloud == nil {
 		return notChecked(fmt.Errorf("%s", i18n.T("no Cloud.ru client", "нет клиента Cloud.ru")))
 	}
+	// GET /vms/{id} carries no project: for a record of another project a
+	// 404 would read as "deleted outside evo" while the VM lives there
+	// (ревью Fable на #81) — and destroy by vm_id would then drop the
+	// record and release the floating IP of a live VM.
 	if rec.ProjectID != "" && e.Config.ProjectID != "" && rec.ProjectID != e.Config.ProjectID {
 		return notChecked(clerrors.New(clerrors.CodeConfigInvalid,
 			i18n.T("the record is from another project than the active one", "запись из другого проекта, чем активный"), ""))
@@ -125,6 +130,8 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 	if err != nil {
 		var ce *clerrors.CLIError
 		if stderrors.As(err, &ce) && ce.Code == clerrors.CodeVMNotFound {
+			// Under another key than the record's a 404 is «not checked»,
+			// not «deleted outside evo» (L3, «Риск» 43).
 			if nv := e.NotVisibleToThisKey(*rec); nv != nil {
 				return notChecked(nv)
 			}

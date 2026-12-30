@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -8,9 +9,18 @@ import (
 
 	"github.com/spf13/cobra"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
+
+// The root --help lists the commands by the products of Cloud.ru
+// Evolution, so a newcomer sees which services evo reaches: the title of a
+// group is the official name of its product, or the names of several; a
+// group without one has a plain title. The cloud products come first,
+// Evolution Compute first of them; the scenarios of evo (a compose project,
+// a stack) follow (owner's decision 30.10, #597, item 30; before: review
+// r5 U5, compose first). The sources of the names are in PR #688. The exit
+// codes go after the list.
 
 func init() {
 	cobra.AddTemplateFunc("exitCodesHelp", clerrors.ExitCodesHelp)
@@ -18,6 +28,8 @@ func init() {
 	cobra.AddTemplateFunc("otherFlags", otherFlagUsages)
 }
 
+// commandGroups: group ID, English and Russian title, the commands in it.
+// A command missing here fails TestRootHelp_EveryCommandHasGroup.
 var commandGroups = []struct {
 	id, en, ru string
 	cmds       []string
@@ -42,6 +54,7 @@ var commandGroups = []struct {
 		[]string{"metrics", "audit", "billing", "org", "iam"}},
 	{"scenarios", "Scenarios: a compose project, a stack:", "Сценарии: compose-проект, стек:",
 		[]string{"init", "deploy", "status", "logs", "verify", "destroy", "cleanup", "stack"}},
+	{"embedded", "Built-in gateway:", "Встроенный шлюз:", embeddedGroups()},
 	{"setup", "Setup:", "Настройка:",
 		[]string{"login", "logout", "configure", "project", "whoami", "doctor", "intent", "history", "diag", "version", "completion", "help"}},
 	{"agents", "For AI agents:", "Для ИИ-агентов:",

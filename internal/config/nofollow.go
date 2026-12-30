@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package config
@@ -8,7 +9,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // FileTooLargeError reports a local state or receipt file exceeding the caller's byte limit.
@@ -38,6 +39,14 @@ func (e *FileReplacedError) Error() string {
 
 var lstatBeforeOpen = os.Lstat
 
+// OpenNoFollow opens a file evo keeps in its configuration directory or a
+// project's .evo/ only as itself: a symlink or another non-regular file put
+// in its place — committed to a repository, it comes with git clone — is
+// an error, not a way to write, create or read the file it points to
+// (findings ledger 1.8, № 29; R-67, «Риск», conclusion 61). O_NOFOLLOW
+// refuses a link at the open where there is one; the file opened is then
+// checked to be the one Lstat saw. A file rewritten whole goes through
+// WriteFileAtomic instead: its rename replaces a link.
 func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 	before, lerr := lstatBeforeOpen(path)
 	if lerr == nil && !before.Mode().IsRegular() {
@@ -68,6 +77,11 @@ func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 	return f, nil
 }
 
+// ReadFileNoFollow is os.ReadFile through OpenNoFollow: a file of evo that
+// is read and rewritten, or whose lines leave the computer, is read only as
+// itself — a link's target, a private key say, is never its content
+// («Риск», conclusion 66). A missing file is os.ErrNotExist, as with
+// os.ReadFile.
 func ReadFileNoFollow(path string) ([]byte, error) {
 	return ReadFileNoFollowLimit(path, 0)
 }
@@ -75,11 +89,23 @@ func ReadFileNoFollow(path string) ([]byte, error) {
 // ReadFileNoFollowLimit reads a regular file without following symlinks and
 // refuses files larger than maxBytes when maxBytes > 0.
 func ReadFileNoFollowLimit(path string, maxBytes int64) ([]byte, error) {
+	return ReadFileNoFollowLimitChecked(path, maxBytes, nil)
+}
+
+// ReadFileNoFollowLimitChecked applies check to the opened regular file
+// before reading any bytes. Checking the path separately would race with
+// atomic replacement of a credential or trust store.
+func ReadFileNoFollowLimitChecked(path string, maxBytes int64, check func(*os.File) error) ([]byte, error) {
 	f, err := OpenNoFollow(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if check != nil {
+		if err := check(f); err != nil {
+			return nil, err
+		}
+	}
 	if maxBytes > 0 {
 		if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
 			return nil, &FileTooLargeError{Path: path, MaxBytes: maxBytes}

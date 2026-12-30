@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package mcp
@@ -22,8 +23,9 @@ import (
 	"sync"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // Streamable HTTP transport (MCP 2025-03-26 / 2025-06-18):
@@ -166,6 +168,8 @@ func (h *HTTPHandler) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if v := r.Header.Get(headerProtocol); v != "" && !supportedProtocol(v) {
+		// The value is the client's: the refusal names what the server
+		// speaks instead (Астра #2385).
 		http.Error(w, "unsupported "+headerProtocol+"; supported: "+strings.Join(supportedProtocolVersions, ", "), http.StatusBadRequest)
 		return
 	}
@@ -196,6 +200,9 @@ func (h *HTTPHandler) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// authorized checks the bearer token in constant time. The scheme is
+// case-insensitive: "bearer <token>" is as good as "Bearer <token>"
+// (RFC 9110 §11.1; release audit, R-08).
 func (h *HTTPHandler) authorized(r *http.Request) bool {
 	if h.opts.BearerToken == "" {
 		return true
@@ -500,6 +507,8 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 		if req.isNotification() {
 			return nil, false
 		}
+		// The limit is this server's, not Cloud.ru's: SERVER_BUSY, not
+		// API_RATE_LIMITED (release audit, L-03).
 		return h.srv.toolResult(req, tools.ErrResult(clierrors.New(clierrors.CodeServerBusy, fmt.Sprintf(
 			"server busy: %d tool calls are already running on this evo MCP server", httpMaxToolCalls),
 			"Retry when one of the running calls has finished; Cloud.ru was not asked")), true), false
@@ -520,12 +529,20 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 		ctx = tools.WithStatelessConsentSession(ctx, "mcp:http-stateless")
 	}
 	start := time.Now()
-	resp = h.srv.handle(ctx, scope, req)
-	if h.opts.Logger != nil {
-		var p struct {
-			Name string `json:"name"`
+	var p struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(req.Params, &p)
+	// H18 applies to every HTTP call, including stateless, batch and SSE.
+	// Refuse before entering any handler, regardless of server flags.
+	if t, ok := h.srv.reg.Lookup(p.Name); ok && gatewayTool(t) {
+		if !req.isNotification() {
+			resp = h.srv.toolResult(req, httpModuleRefusal(), true)
 		}
-		_ = json.Unmarshal(req.Params, &p)
+	} else {
+		resp = h.srv.handle(ctx, scope, req)
+	}
+	if h.opts.Logger != nil {
 		status := callStatus(resp)
 		if ctx.Err() != nil {
 			status = "cancelled: " + context.Cause(ctx).Error()
@@ -539,6 +556,15 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 	return resp, false
 }
 
+func httpModuleRefusal() string {
+	return tools.ErrResult(clierrors.New(clierrors.CodeUsage,
+		i18n.T("Gateway modules are disabled over MCP HTTP (H18).", "Модули шлюза отключены по MCP HTTP (H18)."),
+		i18n.T("Ask the server operator about access.", "Уточните доступ у администратора сервера.")))
+}
+
+// logTool is the tool of a call as the log names it: a name of the
+// registry, or "unknown" — the name is the client's text otherwise, and
+// the log is not its place (Астра #2382).
 func (h *HTTPHandler) logTool(name string) string {
 	if _, ok := h.srv.reg.Lookup(name); ok {
 		return name
@@ -546,6 +572,9 @@ func (h *HTTPHandler) logTool(name string) string {
 	return "unknown"
 }
 
+// logMethod is the HTTP method of a request as the log names it: one of
+// HTTP's own, or "other" — any other is the client's text, logged before
+// authentication too (Астра #2382).
 func logMethod(m string) string {
 	switch m {
 	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,

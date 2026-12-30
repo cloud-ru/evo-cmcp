@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -11,10 +12,16 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
+
+// Tab completes the values of the arguments that name a resource or an
+// entry of a catalogue (release plan 1.5): which ones, and from which list,
+// the registry decides (tools.Registry.Completes, Complete). Every command
+// registers its completions here, from that one declaration — the trees,
+// the engine commands and the root's scope flags alike.
 
 // completeValues is the completion of the argument arg of tool; tool ""
 // completes by the argument's name alone (the root's --region,
@@ -22,8 +29,9 @@ import (
 // cobra keeps the functions of flags in a table of the process, and one
 // that held a registry would keep it for good.
 func completeValues(tool string, args ...string) cobra.CompletionFunc {
-	return func(cmd *cobra.Command, _ []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
-		if completionProjectIDInvalid(cmd) {
+	return func(cmd *cobra.Command, positionals []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
+		reg := registryOf(cmd)
+		if completionProjectIDInvalid(cmd) || isExternalCommand(reg, cmd, positionals) {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
 		ctx := cmd.Context()
@@ -31,7 +39,7 @@ func completeValues(tool string, args ...string) cobra.CompletionFunc {
 			ctx = context.Background()
 		}
 		var out []cobra.Completion
-		for _, c := range registryOf(cmd).CompleteAny(ctx, tool, args, toComplete) {
+		for _, c := range reg.CompleteAny(ctx, tool, args, toComplete) {
 			if c.Value == "" || strings.TrimSpace(c.Value) != c.Value || output.SanitizeCell(c.Value) != c.Value {
 				continue
 			}
@@ -79,6 +87,13 @@ func registerFlagCompletions(reg *tools.Registry, cmd *cobra.Command, tool strin
 	}
 }
 
+// treeCompletion is Tab on an argument of a tree command (#718): the
+// positional at the cursor, by the first of its names the registry
+// completes ("vm_id|name": vm_id), the shell's files only where the
+// registry declares it a path (CLISpec.Files, CLISpec.Paths). Past the positionals, on an
+// empty word, the flags the call still lacks — the required first, then
+// the others — with a line of ActiveHelp: what is still required, or that
+// the call is ready to run.
 func treeCompletion(reg *tools.Registry, t tools.Tool, pos []positional, flags map[string]string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
 		if len(args) < len(pos) && !pos[len(args)].rest {
@@ -207,6 +222,11 @@ func registerFlagHints(reg *tools.Registry, cmd *cobra.Command, t tools.Tool, fl
 	}
 }
 
+// tabRequired is the value of cobra's "required" annotation that evo puts
+// on the flags a call needs: cobra's Tab on "-" offers the annotated flags
+// first and alone while any is unset, and only the value "true" makes cobra
+// refuse the run itself — evo's refusal stays the tool's (tools.CheckArgs),
+// one check on both surfaces (#718, T2).
 const tabRequired = "evo"
 
 // markTabRequired annotates the flags of cmd whose arguments a call of t
@@ -226,6 +246,11 @@ func markTabRequired(cmd *cobra.Command, t tools.Tool, flags map[string]string) 
 	}
 }
 
+// tabNoFiles is the one point of Tab's default (#718, T1): a command that
+// does not complete its arguments itself says there is nothing to complete
+// (ShellCompDirectiveNoFileComp) instead of cobra's fallback to the
+// shell's files. Files come only where the registry declares a path
+// (positionalCompletion).
 func tabNoFiles(c *cobra.Command) {
 	if c.ValidArgsFunction == nil && len(c.ValidArgs) == 0 {
 		c.ValidArgsFunction = cobra.NoFileCompletions
@@ -253,6 +278,10 @@ func registerEngineCompletions(root *cobra.Command, reg *tools.Registry) {
 	}
 }
 
+// zshMenuStyle is what evo completion zsh adds before the script calls _evo
+// (#718, T4): the arrows choose among the candidates of evo, as Tab Tab
+// does in bash — only for evo, and only when the person has no style of
+// their own for it (zstyle -L reads it).
 const zshMenuStyle = `# evo: choose a candidate with the arrows, unless you have your own style for evo.
 if [[ -z "$(zstyle -L ':completion:*:*:evo:*' menu)" ]]; then
     zstyle ':completion:*:*:evo:*' menu yes select

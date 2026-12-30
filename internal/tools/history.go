@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -8,16 +9,70 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
+func (r *Registry) historyOutcome(name string, args map[string]any, answer string, isErr bool) history.Outcome {
+	d := r.declOf(name)
+	if !d.External {
+		return historyOutcome(name, args, answer, isErr)
+	}
+	op := d.Op
+	var result struct{ ID, Status string }
+	_ = json.Unmarshal([]byte(answer), &result)
+	out := history.Outcome{Kind: d.Group + "/" + op.ObjectKind, ResourceID: firstNonEmptyStr(result.ID, stringArg(args, op.TargetArg)), Result: history.Unknown}
+	switch {
+	case isErr:
+		out.Reason = answerReason(answer)
+		if !externalOutcomeUnknown(answer) {
+			out.Result = history.Error
+		}
+	case op.MutationKind == "delete":
+		if result.Status == "deleted" {
+			out.Result = history.Deleted
+		}
+	case op.MutationKind == "create":
+		if result.Status == "created" && result.ID != "" {
+			out.Result = history.Created
+		}
+	default:
+		out.Result = history.Changed
+	}
+	return out
+}
+
+// historyOutcome is what the answer of a call of tool name with args says
+// for the journal of changes (D43): one reading of an answer for every
+// point that ends a record of an intent. A line closes only on an outcome
+// that is certain; in doubt it stays live («Риск», conclusion 300):
+//
+//   - a refusal is an error — unless the answer names what the call made
+//     (a VM in an error state, a stack in part): that is unknown, with its
+//     id;
+//   - «already deleted» is said as such (D26);
+//   - another «already» of a create — the resource of the name is there —
+//     is found, with its id; of any other tool, a change that was not
+//     needed;
+//   - a delete that goes on (deleting, a next step) is unknown, with the
+//     ids; one that ended removed its resource;
+//   - a create made the resource its declaration names (createdRef); a
+//     create whose answer names none is unknown, not a change;
+//   - a stack is told by its job (the job_id of the answer);
+//   - any other answer is a change of a resource that is there.
+//
+// The kind of the resource goes with its id (resourceKind), so a reader
+// tells the lines of one resource from those of another of the same id
+// or name.
+//
+// A point whose outcome is not known (intent.End, intent.Hold) takes the
+// same reading and says unknown itself.
 func historyOutcome(name string, args map[string]any, answer string, errFlag ...bool) history.Outcome {
 	isErr := len(errFlag) > 0 && errFlag[0]
 	var res map[string]any
@@ -39,6 +94,10 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 		details, _ := res["details"].(map[string]any)
 		return createdRef(name, args, details)
 	}
+	// What a refusal says the call made is in its answer only: a create
+	// named by its argument (secret_create's path) has the name whatever
+	// the cloud did, and a refusal that made nothing names none («Риск»,
+	// conclusion 300, finding 300-1).
 	madeByAnswer := func() string {
 		if !isCreate {
 			return ""
@@ -49,10 +108,19 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 		details, _ := res["details"].(map[string]any)
 		return createdID(name, details)
 	}
+	// A stack is told by its job: its steps go round the record of an
+	// intent (journalDepthKey), so the line of the job keeps what the
+	// stack made live — made while its job runs or is done, gone when it
+	// is destroyed, unknown otherwise («Риск», conclusion 300, У6; Астра,
+	// #2166).
+	// The job is the answer's, or the call's: stack_destroy names it by
+	// its argument only.
 	job := stringArg(res, "job_id")
 	if job == "" {
 		job = stringArg(args, "job_id")
 	}
+	// Only a tool of the stacks is told by its job: another answer that
+	// names a job_id is not a stack's («Риск», 300-2).
 	if job != "" && groupOf(name) == "stack" {
 		out.Kind, out.ResourceID, out.JobID = "stack", job, job
 		out.Reason = answerReason(answer)
@@ -77,6 +145,9 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 		}
 		switch {
 		case out.Reason != "" && status == "" && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeUsage):
+			// The call was refused whole, with no job status: a job_id
+			// mistyped, a call refused before any step — nothing made
+			// («Риск», 300-1).
 			out.Result, out.ResourceID = history.Error, ""
 		case out.Reason != "":
 			out.Result = history.Unknown
@@ -111,6 +182,10 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 			out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
 		}
 	case reason != "" && answerOutcomeUnknown(answer):
+		// Cut after it sent — the network, a time limit, Ctrl-C: what it
+		// made may be there, named by its argument too («Риск», conclusion
+		// 311, У2). A call that sent no write at all is an error at its
+		// end (beginIntent), whatever this says.
 		out.Result, out.Reason, out.ResourceID = history.Unknown, reason, made()
 	case reason != "":
 		if id := madeByAnswer(); id != "" {
@@ -203,10 +278,14 @@ func resourceKind(tool string) string {
 // tool lives in: the parent its delete declares (a cluster, a bucket); ""
 // for a resource of a project.
 func resourceParent(tool string) string {
-	if d, ok := deleteOf(tool); ok {
-		return d.parent
+	return decls[tool].resourceParent()
+}
+
+func (d Decl) resourceParent() string {
+	if d.Delete.arg != "" {
+		return d.Delete.parent
 	}
-	if c, ok := createdOf(tool); ok && c.delete != "" {
+	if c := d.Created; c.delete != "" {
 		if d, ok := deleteOf(c.delete); ok {
 			return d.parent
 		}
@@ -292,10 +371,17 @@ func (r *Registry) journalCheck(dir string) (DoctorCheck, bool) {
 		Detail: i18n.Tf("%s: %d KB since %s, %d live lines (made and not removed, or an outcome not known)",
 			"%s: %d КБ с %s, живых строк — %d (создано и не удалено или итог неизвестен)", dir, (s.Bytes+1023)/1024, s.Oldest, s.Live)}
 	if len(s.Deferred) > 0 {
+		// A pruning put off is said, with the files in the way and what
+		// they hold: the journal grows, and the person and the agent know
+		// why. No file is to be removed while it holds a live line — a
+		// resource made and not removed («Риск» to 324-3).
 		c.Status, c.Files = CheckWarn, s.Deferred
 		var files []string
 		for _, f := range s.Deferred {
 			if f.Name == history.LiveName {
+				// Lines of LiveName not read are evo's own when the mark of
+				// the days pruned is gone: they are not said to be another's,
+				// and LiveName is never to be removed («Риск», 358, У4).
 				files = append(files, i18n.Tf("%s: %d lines not read — the mark of the days pruned is gone or older than them; %d lines evo did not write, %d live; %s is not to be moved or removed whatever the counts",
 					"%s: строк не читается — %d: метки вычищенных дней нет или она старше их; строк не от evo — %d, живых — %d; %s не переносить и не удалять ни при каком счёте", f.Name, f.Unread, f.NotEvos, f.Live, f.Name))
 				continue
@@ -306,6 +392,8 @@ func (r *Registry) journalCheck(dir string) (DoctorCheck, bool) {
 			"; очистка отложена: продолжение изменило бы то, что history находит живым, — ничего не удаляется, и журнал растёт; очистка пробует снова каждый день (%s). Живое показывает history. Файл с живыми строками не переносить и не удалять: живая строка — ресурс, созданный и не удалённый, или неизвестный итог", strings.Join(files, "; "))
 	}
 	if s.Unfinished {
+		// A pruning that did not fit its limit of time is said: the journal
+		// it was to prune grows («Риск», conclusion 356, У2).
 		c.Status = CheckWarn
 		c.Detail += i18n.T("; the last pruning did not fit its limit of time (a large journal): nothing was removed, and it tries again the next day",
 			"; последняя очистка не уложилась в свой предел времени (журнал велик): ничего не удалено, очистка попробует снова на следующий день")

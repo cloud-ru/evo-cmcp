@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package login
@@ -17,8 +18,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
 // person is what the ID token says of the human who signed in.
@@ -27,6 +28,10 @@ type person struct {
 	Login string // e-mail, else the preferred user name, else sub
 }
 
+// verifyIDToken checks the ID token of step 7: its RS256 signature by the
+// key of jwks named by kid, iss equal to issuer, aud holding clientID, the
+// nonce of this login and an exp after now. Any failure is AUTH_FAILED,
+// and nothing is created (contract B-1, step 7).
 func (c *Config) verifyIDToken(ctx context.Context, jwks, raw, issuer, nonce string, now time.Time) (person, error) {
 	fail := func(what string) (person, error) {
 		return person{}, clierrors.New(clierrors.CodeAuthFailed, eIDToken(what), eIDTokenHint())

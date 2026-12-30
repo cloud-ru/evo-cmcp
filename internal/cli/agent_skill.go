@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -10,8 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // The rules of evo for an AI agent (SKILL.md): 'evo agent skill' prints
@@ -26,7 +27,7 @@ import (
 // (Claude Code reads it from the first line; AGENTS.md gets the body only).
 const skillFrontMatter = `---
 name: evo
-description: Manage Cloud.ru Evolution with the evo CLI or the evo MCP server - VMs, disks, networks, Kubernetes, databases, Object Storage, secrets, deploy of docker-compose projects. Use it for any task on Cloud.ru resources.
+description: Manage Cloud.ru Evolution with the evo command-line utility or the evo MCP server - VMs, disks, networks, Kubernetes, databases, Object Storage, secrets, deploy of docker-compose projects. Use it for any task on Cloud.ru resources.
 ---
 
 `
@@ -35,6 +36,8 @@ description: Manage Cloud.ru Evolution with the evo CLI or the evo MCP server - 
 // the ones an agent sends the person to.
 var skillLocalCommands = []string{"evo configure", "evo project use", "evo init", "evo verify", "evo agent setup", "evo cleanup receipts", "evo cleanup resolve"}
 
+// skillExamples are the commands the rules show, each a valid command
+// (TestAgentSkill_ExamplesAreValid).
 var skillExamples = []string{
 	"evo vm list --json",
 	"evo tools describe vm_get --json",
@@ -47,12 +50,16 @@ var skillExamples = []string{
 // rules of a read-only agent leave out.
 const skillConsentExample = "evo vm create web --image Ubuntu-24.04 --yes --json   # only after the person said yes"
 
+// skillReadOnly heads the rules of an agent set up with --read-only. The
+// server's --read-only bounds the server only: an agent with a terminal
+// can run the CLI with the same key (live check of #217, 23.10), so the
+// rules forbid that too and name the boundary that holds, the key.
 const skillReadOnly = `## This agent is read-only
 
 The person set this agent up with ` + "`--read-only`" + `: it reads Cloud.ru and changes
-nothing there — not through the MCP server, and not through the evo CLI or a
-terminal either. The server refuses a change; the CLI with the same key does
-not, so this rule is yours to keep.
+nothing there — not through the MCP server, and not by running ` + "`evo`" + ` in a terminal
+either. The server refuses a change. Running ` + "`evo`" + ` in a terminal with the same
+key does not, so this rule is yours to keep.
 
 - Never run a command that creates, changes, starts, stops or deletes, with or
   without ` + "`--yes`" + `; never call a tool with ` + "`confirmed=true`" + `.
@@ -73,9 +80,16 @@ func agentSkill(root *cobra.Command, readOnly bool) string {
 // agentSkillBody is the rules without the front matter: the evo section of
 // AGENTS.md.
 func agentSkillBody(root *cobra.Command, readOnly bool) string {
-	reg := tools.New(nil)
+	reg := registryOf(root)
 	var untrusted, raw []string
+	groups := reg.Groups()
+	visible := func(t tools.Tool) bool {
+		return !t.Decl.External || (slices.Contains(groups, t.Group) && (!readOnly || !tools.AlwaysNeedsConsent(t)))
+	}
 	for _, t := range reg.Tools() {
+		if !visible(t) {
+			continue
+		}
 		if t.UntrustedOutput {
 			untrusted = append(untrusted, "`"+t.Name+"`")
 		}
@@ -95,9 +109,9 @@ func agentSkillBody(root *cobra.Command, readOnly bool) string {
 	consent := fmt.Sprintf(`2. A change waits for the person. Exit code %d, or `+"`\"status\": \"confirmation_required\"`"+`
    in MCP, means: stop, show the preview to the person (what is created or
    deleted, and the price) and ask. The `+"`approval`"+` field says the same.
-3. Consent comes only from the person: `+"`--yes`"+` in the CLI, `+"`confirmed=true`"+` in
-   MCP, and only after they said yes to this preview. Never add it on your own.
-4. Before a change, see its preview: `+"`--dry-run`"+` in the CLI, the call without
+3. Consent comes only from the person: `+"`--yes`"+` in an `+"`evo`"+` command, `+"`confirmed=true`"+` in MCP,
+   and only after they said yes to this preview. Never add it on your own.
+4. Before a change, see its preview: `+"`--dry-run`"+` in an `+"`evo`"+` command, the call without
    `+"`confirmed`"+` in MCP.`, clerrors.ExitConfirmationRequired)
 	consentRow := "ask the person; after their yes, repeat with `--yes`"
 	head, examples := "", skillExamples
@@ -107,8 +121,8 @@ func agentSkillBody(root *cobra.Command, readOnly bool) string {
    cloud: stop and give the person the command to run themselves.
 3. Never add `+"`--yes`"+` or `+"`confirmed=true`"+`, even after the person said yes: the
    person makes the change.
-4. `+"`--dry-run`"+` in the CLI, or the call without `+"`confirmed`"+` in MCP, shows what a
-   change would do; that is as far as this agent goes.`, clerrors.ExitConfirmationRequired)
+4. `+"`--dry-run`"+` in an `+"`evo`"+` command, or the call without `+"`confirmed`"+` in MCP, shows what
+   a change would do. That is as far as this agent goes.`, clerrors.ExitConfirmationRequired)
 		consentRow = "stop: give the person the command to run themselves"
 		head = skillReadOnly
 		examples = slices.DeleteFunc(slices.Clone(skillExamples), func(e string) bool { return e == skillConsentExample })
@@ -119,8 +133,8 @@ func agentSkillBody(root *cobra.Command, readOnly bool) string {
 
 <!-- Generated from the tool registry of evo%s: 'evo agent skill' prints it. -->
 
-evo is the CLI and the MCP server of Cloud.ru Evolution. Every MCP tool is also
-a command: the tool `+"`vm_list`"+` is `+"`evo vm list`"+`, `+"`vm_get`"+` is `+"`evo vm get`"+`.
+The evo command-line utility and the evo MCP server manage Cloud.ru Evolution.
+Every MCP tool has a command: `+"`vm_list`"+` is `+"`evo vm list`"+`, `+"`vm_get`"+` is `+"`evo vm get`"+`.
 `+"`evo tools describe <tool> --json`"+` shows the arguments of a tool.
 
 %s## Rules
@@ -179,9 +193,9 @@ a command: the tool `+"`vm_list`"+` is `+"`evo vm list`"+`, `+"`vm_get`"+` is `+
 - `+"`evo mcp --toolsets <groups>`"+` shows the agent only these groups: fewer tools,
   less context. It is not a permission boundary.
 - `+"`evo mcp --read-only`"+` makes no call that changes the cloud or reveals a
-  secret. It bounds the server only: the evo CLI with the same key still
-  changes the cloud. An agent nobody watches also needs a key whose service
-  account has only a viewer role.
+  secret. It bounds only the server. An agent running `+"`evo`"+` in a terminal with
+  the same key can still change the cloud. An agent nobody watches also needs
+  a key whose service account has only a viewer role.
 - A task that only reads (costs, inventory, logs) needs no change: ask the
   person to run the server with `+"`--read-only`"+` for it.
 - `+"`evo agent setup --client <client>`"+` connects evo to an MCP client, with the
@@ -190,7 +204,7 @@ a command: the tool `+"`vm_list`"+` is `+"`evo vm list`"+`, `+"`vm_get`"+` is `+
 ## Waiting
 
 - Over MCP a long call (a VM, a deploy) answers within ~45 s with its state so
-  far: call `+"`next_tool`"+` with `+"`next_args`"+` to go on. The CLI waits.
+  far: call `+"`next_tool`"+` with `+"`next_args`"+` to go on. In a terminal, `+"`evo`"+` waits.
 - A change that answers an `+"`operation_id`"+` runs on: wait with its group's
   `+"`*_operation`"+` and `+"`wait_seconds`"+`, again while `+"`done`"+` is false.
 - Progress comes as `+"`notifications/progress`"+` when the call sent a
@@ -204,8 +218,8 @@ a command: the tool `+"`vm_list`"+` is `+"`evo vm list`"+`, `+"`vm_get`"+` is `+
 
 - For a VM (`+"`provision`"+` or `+"`deploy_apply`"+`), pass the `+"`access_file`"+` path to the owner, or the paths by step in `+"`access_files`"+` for a stack; never read the password file.
 - Never repeat a secret or password in the chat, a command line or a log.
-- In the CLI a secret goes in its file flag (`+"`--password-file`"+`, `+"`-`"+` for stdin),
-  never on the command line.
+- When running `+"`evo`"+` in a terminal, pass a secret via its file flag
+  (`+"`--password-file`"+`, `+"`-`"+` for stdin), never on the command line.
 
 ## Sizing
 
@@ -233,10 +247,10 @@ of a group before its first change.
 		clerrors.ExitAPI, clerrors.ExitInterrupted, strings.Join(defaultToolsets, ","))
 
 	commands := toolCommandsByGroup(root, reg)
-	for _, g := range tools.Groups() {
+	for _, g := range groups {
 		n, changing := 0, 0
 		for _, t := range reg.Tools() {
-			if t.Group == g {
+			if t.Group == g && visible(t) {
 				n++
 				if t.Mutating {
 					changing++

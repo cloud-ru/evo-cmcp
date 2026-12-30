@@ -1,9 +1,27 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
 
-import "github.com/cloud-ru/evo-cmcp/internal/engine"
+import "github.com/shatim-ops/evo-cli/internal/gateway"
+
+import "github.com/shatim-ops/evo-cli/internal/engine"
+
+// A tool is described twice, from one place: in English for the agent
+// (Tool.Description and the schema's descriptions — what MCP and
+// 'evo tools describe' with EVO_LANG=en show) and in Russian for the person
+// at the CLI (toolsRU: the help of the tool's command, 'evo tools describe'
+// and 'evo tools list' in Russian). MCP stays English (D6); the Russian
+// texts are not in the schema, which MCP clients get as it is
+// (docs/internal/cli-mcp-parity/spec.md, REQ-5).
+//
+// The Russian texts are written for the CLI: consent is the prompt or --yes
+// (the CLI adds that line itself), not confirmed=true; another tool is named
+// by its command ('evo vm list'), or as 'evo tools call <tool>' while it has
+// none; other arguments are named as flags (--subnet-id).
+// TestRegistry_DescriptionsBothLanguages keeps every tool and every argument
+// described in both languages.
 
 // toolRU is the Russian description of a tool.
 type toolRU struct {
@@ -19,7 +37,7 @@ type toolRU struct {
 }
 
 // confirmedDescRU is confirmedDesc in Russian.
-const confirmedDescRU = "Должно быть true; ставится только после согласия пользователя"
+const confirmedDescRU = gateway.ConfirmedDescRU
 
 // argDescriptionsRU is Tool.ArgDescriptionsRU: the Russian texts of ru, and
 // confirmedDescRU for a confirmed argument with the common English text.
@@ -34,6 +52,9 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 	}
 	if props["retry_confirmation"] != nil {
 		out["retry_confirmation"] = "Одноразовое подтверждение ещё одной отправки после обрыва. Требует отдельного явного согласия человека."
+	}
+	if props["preview_token"] != nil && out["preview_token"] == "" {
+		out["preview_token"] = "Одноразовый токен превью из ответа с запросом подтверждения; передаётся при подтверждении превью"
 	}
 	if props["preview_id"] != nil {
 		out["preview_id"] = "Одноразовый идентификатор превью из ответа confirmation_required. Передаётся при подтверждении только после явного согласия человека с этим превью."
@@ -318,12 +339,12 @@ var toolsRU = map[string]toolRU{
 		Short: "Карточка диска по UUID, включая шифрование и подключённые ВМ",
 		Long: "Прочитать диск одним запросом по UUID. С --allow-project сервер сначала проверяет список дисков проекта. " +
 			"Карточка показывает размер, тип, зону, признаки загрузочного и общего диска, шифрования и доступа только для чтения, " +
-			"серийный номер и подключённые ВМ. Поля, которые не удалось определить, перечислены в not_checked.",
+			"серийный номер, подключённые ВМ и серверы Bare Metal. Поля, которые не удалось определить, перечислены в not_checked.",
 		Args: map[string]string{"disk_id": "UUID диска (из evo disk list)"},
 	},
 	"disk_list": {
-		Short: "Диски: id, имя, размер, состояние, тип, зона, к каким ВМ подключены",
-		Long:  "Диски проекта: id, имя, размер (ГБ), состояние, тип, зона и ВМ, к которым диск подключён. Только чтение.",
+		Short: "Диски: id, имя, размер, состояние, тип, зона, подключения к ВМ и Bare Metal",
+		Long:  "Диски проекта: id, имя, размер (ГБ), состояние, тип, зона, ВМ и серверы Bare Metal, к которым диск подключён. Поле attached принимает значения true, false или unknown (см. not_checked). Только чтение.",
 	},
 	"list_disk_types": {
 		Short: "Типы дисков (UUID и имя, например SSD или HDD)",
@@ -646,7 +667,7 @@ var toolsRU = map[string]toolRU{
 	},
 	"k8s_kubeconfig": {
 		Short: "kubeconfig кластера (по умолчанию со встроенным токеном примерно на час)",
-		Long: "kubeconfig кластера Managed Kubernetes. По умолчанию в него встроен статический токен, и kubectl " +
+		Long: "kubeconfig кластера Managed Kubernetes. По умолчанию после подтверждения (--yes) в него встраивается OIDC-токен сервисного аккаунта, и kubectl " +
 			"и helm работают сразу: исходный kubeconfig Cloud.ru требует exec-плагин cloudlogin, без него kubectl завершается " +
 			"ошибкой 'executable cloudlogin not found'. Токен действует около часа. Исходный kubeconfig с exec-плагином — " +
 			"--embed-token=false.",
@@ -1196,8 +1217,8 @@ var toolsRU = map[string]toolRU{
 	},
 	"cert_delete": {
 		Short: "Удалить сертификат (безвозвратно)",
-		Long: "Удалить сертификат безвозвратно. Если он привязан к балансировщику, удаление может сломать HTTPS; " +
-			"удалить всё равно — --force.",
+		Long: "Удалить сертификат безвозвратно. У привязанного сервиса может перестать работать HTTPS. " +
+			"Для принудительного удаления укажите --force.",
 		Args: map[string]string{
 			"force": "Удалить, даже если сертификат используют другие сервисы (по умолчанию false)",
 			"id":    "id сертификата (обязательный)",
@@ -1223,7 +1244,7 @@ var toolsRU = map[string]toolRU{
 		Short: "Закрытый ключ версии сертификата — открытым текстом",
 		Long: "СЕКРЕТНЫЙ закрытый ключ версии сертификата. privateKey (в живом API — private_key) — текст PEM " +
 			"(-----BEGIN …), раскодированный из Base64 ответа API (key_format: pem; base64 — если значение API " +
-			"не PEM в Base64). 'evo cert import' принимает ключ в Base64.",
+			"не PEM в Base64). 'evo cert import' принимает PEM как есть или в Base64.",
 		Args: map[string]string{
 			"certificate_id": "id сертификата (обязательный)",
 			"confirmed": "Ответ содержит закрытый ключ открытым текстом. Должно быть true; ставится только после согласия " +
@@ -1615,7 +1636,7 @@ var toolsRU = map[string]toolRU{
 		},
 	},
 	"ca_start": {
-		Short: "Запустить остановленное приложение Container Apps",
+		Short: "Запустить остановленное приложение Container Apps (платно)",
 		Long:  "Запустить остановленное приложение Container Apps; пока оно работает, оно оплачивается.",
 		Args: map[string]string{
 			"name": "Имя приложения",
@@ -2016,17 +2037,16 @@ var toolsRU = map[string]toolRU{
 			"общей группе безопасности зоны. Проект — каталог, где запущен evo (у сервера MCP — каталог его запуска); " +
 			"compose-файл другого развёртывания отклоняется. Подтверждение нужно и для обновления (в превью — compose_changed); в CLI выполняется интерактивно или через --yes, а при повторном вызове по превью передаётся preview_token.",
 		Args: map[string]string{
-			"compose_file":  "Файл compose (по умолчанию docker-compose.yml)",
-			"compose_hash":  "Хеш compose-файла, на который дано согласие (next_args незаконченного deploy); файл другой — снова превью",
-			"preview_token": "Одноразовый токен превью из ответа с запросом подтверждения; передаётся при подтверждении превью",
-			"cidr":          "CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются",
-			"disk_size":     "Загрузочный диск, ГБ (по умолчанию 10, или минимум образа)",
-			"flavor":        "Flavor ВМ или auto (по умолчанию)",
-			"force":         "Развернуть заново неизменный compose",
-			"image":         "Загрузочный образ, Ubuntu или Debian (не Astra Linux, Альт, РЕД ОС)",
-			"image_id":      "UUID загрузочного образа",
-			"project_id":    "UUID проекта",
-			"region":        "UUID зоны",
+			"compose_file": "Файл compose (по умолчанию docker-compose.yml)",
+			"compose_hash": "Хеш compose-файла, на который дано согласие (next_args незаконченного deploy); файл другой — снова превью",
+			"cidr":         "CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются",
+			"disk_size":    "Загрузочный диск, ГБ (по умолчанию 10, или минимум образа)",
+			"flavor":       "Flavor ВМ или auto (по умолчанию)",
+			"force":        "Развернуть заново неизменный compose",
+			"image":        "Загрузочный образ, Ubuntu или Debian (не Astra Linux, Альт, РЕД ОС)",
+			"image_id":     "UUID загрузочного образа",
+			"project_id":   "UUID проекта",
+			"region":       "UUID зоны",
 		},
 	},
 	"status": {
@@ -2065,5 +2085,7 @@ var toolsRU = map[string]toolRU{
 	},
 }
 
+// deleteWaitRU is the wait argument of a delete that reads its outcome
+// (D74).
 const deleteWaitRU = "Ждать ли итог удаления: по умолчанию до ~45 с — deleted, отказ платформы или deleting со следующим шагом; " +
 	"--wait=false — ответ deleting с operation_id сразу, без чтения итога"

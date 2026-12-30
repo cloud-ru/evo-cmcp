@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package errors
@@ -8,9 +9,13 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// CloudError is a non-2xx HTTP response returned by a Cloud.ru service API.
+// In English (EVO_LANG=en, --json, MCP) it renders as "<service> API <status>: <body>",
+// preserving wire text byte-for-byte. In the Russian CLI it frames the verbatim
+// cloud body in Russian (D6).
 type CloudError struct {
 	Service string
 	Status  int

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -6,9 +7,19 @@ package cli
 import (
 	"maps"
 
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
+
+// The tree commands are made from the tools. A tool is described in English
+// for the agent (MCP) and in Russian for the CLI, both in the registry
+// (internal/tools, toolsRU): the Russian help of a tree command — summary,
+// long help, every flag — is the tool's Russian description, written for the
+// CLI: consent is the prompt or --yes, not confirmed=true, and other tools
+// are named by their commands, or as 'evo tools call <tool>' while they have
+// none (TestTrees_RussianFlags, TestTrees_RussianShorts). What stays here is
+// the CLI's own presentation: the summary of each tree and the Russian
+// tables.
 
 // treeGroupShortRU is the Russian summary of each tree.
 var treeGroupShortRU = map[string]string{
@@ -38,6 +49,14 @@ var treeGroupShortRU = map[string]string{
 	"metrics":     "Service Monitoring: метрики",
 	"stack":       "Стеки: несколько ресурсов по одному манифесту",
 }
+
+// Every tree speaks Russian in its human tables when the CLI does: the
+// column titles (treeHeadersRU), да/нет for booleans and the notes under a
+// list (tableView). The README promised the vm and disk trees in Russian,
+// every tree after them spoke Russian from the start (PAR-16), and the
+// trees of v1.1 in between (image, vpc, k8s, pg, s3, secret) followed in
+// 1.2 (owner's decision Q11). --json and MCP keep the tool's keys and
+// English notes.
 
 // legacyRussianTrees are the trees whose tables were Russian in v1.1: they
 // take the titles from columnHeaderRU alone, so that a title added for
@@ -83,27 +102,28 @@ var moreColumnHeaderRU = map[string]string{
 	"vm_ip":                "IP ВМ",
 	"flavor_name":          "Flavor",
 	"created_at":           "Создано",
-	"default":              "По умолчанию",
-	"subnet":               "Подсеть",
-	"next_hop_type":        "Тип следующего узла",
-	"ip_address":           "IP-адрес",
-	"available":            "Свободен",
-	"nat_gateway":          "На NAT-шлюзе",
-	"flavor":               "Flavor",
-	"flavor_id":            "ID flavor",
-	"ram":                  "RAM",
-	"desired":              "Узлов",
-	"minCount":             "Узлов от",
-	"maxCount":             "Узлов до",
-	"memory_gb":            "RAM, ГБ",
-	"flavor_type":          "Тип flavor",
-	"max_hosts":            "Хостов до",
-	"created":              "Создан",
-	"key":                  "Ключ",
-	"size":                 "Размер, байт",
-	"last_modified":        "Изменён",
-	"path":                 "Путь",
-	"description":          "Описание",
+	// The trees of v1.1 (Q11).
+	"default":       "По умолчанию",
+	"subnet":        "Подсеть",
+	"next_hop_type": "Тип следующего узла",
+	"ip_address":    "IP-адрес",
+	"available":     "Свободен",
+	"nat_gateway":   "На NAT-шлюзе",
+	"flavor":        "Flavor",
+	"flavor_id":     "ID flavor",
+	"ram":           "RAM",
+	"desired":       "Узлов",
+	"minCount":      "Узлов от",
+	"maxCount":      "Узлов до",
+	"memory_gb":     "RAM, ГБ",
+	"flavor_type":   "Тип flavor",
+	"max_hosts":     "Хостов до",
+	"created":       "Создан",
+	"key":           "Ключ",
+	"size":          "Размер, байт",
+	"last_modified": "Изменён",
+	"path":          "Путь",
+	"description":   "Описание",
 }
 
 // treeColumnHeaderRU are the titles a tree gives a column its own way.
@@ -156,7 +176,9 @@ var columnHeaderRU = map[string]string{
 	"free_tier":       "Бесплатный уровень",
 	"size_gb":         "Размер, ГБ",
 	"disk_type":       "Тип",
-	"attached_to":     "Подключён к",
+	"attached":        "Подключён",
+	"attached_to":     "ВМ",
+	"servers":         "Серверы Bare Metal",
 	"enabled":         "Открыта",
 }
 
@@ -169,6 +191,9 @@ var listNoteRU = map[string]string{
 // noteLabelRU names the other notes under a list.
 var noteLabelRU = map[string]string{"note": "Примечание", "warning": "Предупреждение", "hint": "Подсказка", "tariff_url": "Тарифы"}
 
+// valuesRU puts into an answer the Russian text of the values the CLI
+// knows one of: a price's source (pricing.SourceRU). The JSON and MCP keep
+// the value — code compares it; a person reads the table (D6; Астра #1835).
 func valuesRU(v any) {
 	switch x := v.(type) {
 	case map[string]any:

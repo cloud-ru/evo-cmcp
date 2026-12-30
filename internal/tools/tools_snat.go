@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -9,13 +10,13 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // resolveZone turns an optional zone name / explicit availability_zone_id
@@ -150,7 +151,7 @@ func (s *Registry) planSnatCreate(ctx context.Context, args map[string]any) (*Pl
 		"will_create": will,
 		"preview":     card,
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: eng.Config.ProjectID, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		gw, err := eng.Cloud.CreateNATGateway(ctx, provision.CreateNATGatewayRequest{
 			Name:               name,
@@ -268,6 +269,10 @@ func nested(m map[string]any, key, field string) any {
 	return nil
 }
 
+// gatewayInZone is the SNAT gateway of the list in zone zoneID: a zone's
+// router takes one, and a second was refused after consent (422 «Router
+// already …», D54, FB15-17). Only a gateway whose answer names its zone
+// counts; one that does not decides nothing.
 func gatewayInZone(gateways []map[string]any, zoneID string) (string, error) {
 	var match string
 	for _, row := range gateways {

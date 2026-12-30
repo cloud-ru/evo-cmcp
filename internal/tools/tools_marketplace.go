@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -7,11 +8,16 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/marketplace"
-	"github.com/cloud-ru/evo-cmcp/internal/mk8s"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/marketplace"
+	"github.com/shatim-ops/evo-cli/internal/mk8s"
 )
+
+// marketplace_list: the read-only showcase of the VM images of the shared
+// catalogue and the Managed Kubernetes addons, in one list. Deploying stays
+// in the trees (provision with image, k8s_add_addon with name): no unified
+// install tool (PR #65).
 
 const marketplaceListDescription = "Read-only: what Cloud.ru offers to deploy, in one list: shared-catalogue VM images and Managed Kubernetes addons. " +
 	"vm-os is a heuristic: public images and marketplace images named after an OS family. " +
@@ -20,6 +26,7 @@ const marketplaceListDescription = "Read-only: what Cloud.ru offers to deploy, i
 	"billable: addons only (an image's price is unknown). If one catalogue cannot be read, the other comes with warnings[]."
 
 func marketplaceListSchema() map[string]any {
+	// As enumProp lists them, so checkedArgs refuses others (G13-1).
 	kind := enumProp("Only this kind: vm-os (OS images), vm-app (Marketplace products on a VM) or k8s-addon. Default: all three.", marketplace.Kinds...)
 	return objSchema(map[string]any{
 		"query": strProp("Substring of the name or display name (addons: also the description), case-insensitive. Default: everything."),

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -19,11 +20,12 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // The command trees (vm, image, disk, vpc, k8s, pg, s3, dns, lb and the
@@ -80,6 +82,8 @@ var treeRenders = map[string]renderFunc{
 	"billing-finops":   renderBillingFinops,
 }
 
+// treeGroupShort is the English summary of each tree (treeGroupShortRU is
+// the Russian one). A CLISpec group without one fails TestTrees_BuildAndHelp.
 var treeGroupShort = map[string]string{
 	"vm":          "Virtual machines",
 	"image":       "VM images: operating systems and Marketplace products",
@@ -119,13 +123,17 @@ var (
 // internal/cli builds by hand (engineCommands). A group "" holds the
 // commands at the root.
 func treeGroupsOf(reg *tools.Registry) []treeGroup {
+	// Signed descriptions and groups belong only to their registry.
+	external := slices.ContainsFunc(reg.Tools(), func(t tools.Tool) bool { return t.Decl.External && !t.Decl.Embedded })
 	lang := i18n.Lang()
-	treeGroupsStaticMu.RLock()
-	if cached, ok := treeGroupsStatic[lang]; ok {
+	if !external {
+		treeGroupsStaticMu.RLock()
+		if cached, ok := treeGroupsStatic[lang]; ok {
+			treeGroupsStaticMu.RUnlock()
+			return cached
+		}
 		treeGroupsStaticMu.RUnlock()
-		return cached
 	}
-	treeGroupsStaticMu.RUnlock()
 	byGroup := map[string][]treeCmd{}
 	headers := map[string]map[string]string{} // treeHeadersRU, once per group
 	for _, t := range reg.Tools() {
@@ -143,7 +151,7 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 		if t.CLI.Render != "" {
 			c.render = treeRenders[t.CLI.Render]
 			if c.render == nil {
-				panic("command tree: " + t.Name + ": no view " + t.CLI.Render)
+				panic("command tree: " + t.Name + ": no view " + t.CLI.Render) // caught by TestParity_CommandsAndTools
 			}
 		}
 		byGroup[t.CLI.Group] = append(byGroup[t.CLI.Group], c)
@@ -152,7 +160,11 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 	for name, cmds := range byGroup {
 		sort.Slice(cmds, func(i, j int) bool { return cmds[i].Verb < cmds[j].Verb })
 		g := treeGroup{Name: name, Cmds: cmds}
+		first, _ := reg.Lookup(cmds[0].Tool)
 		switch {
+		case first.Decl.External:
+			// Both transports carry translated group titles in the declaration.
+			g.Short = i18n.T(first.Decl.GroupHelpEN, first.Decl.GroupHelpRU)
 		case name == "":
 		case engineToolAt("evo "+name) != "":
 			// The commands of an engine command (evo deploy plan): its
@@ -160,7 +172,7 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 		default:
 			short, ok := treeGroupShort[name]
 			if !ok {
-				panic("command tree: no summary for group " + name)
+				panic("command tree: no summary for group " + name) // caught by TestTrees_BuildAndHelp
 			}
 			g.Short = short
 			if ru, ok := treeGroupShortRU[name]; ok {
@@ -170,12 +182,16 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	treeGroupsStaticMu.Lock()
-	treeGroupsStatic[lang] = out
-	treeGroupsStaticMu.Unlock()
+	if !external {
+		treeGroupsStaticMu.Lock()
+		treeGroupsStatic[lang] = out
+		treeGroupsStaticMu.Unlock()
+	}
 	return out
 }
 
+// toolAnnotation marks a command built from a tool's CLISpec with the
+// tool's name (TestParity_CommandsAndTools reads it).
 const toolAnnotation = "evo.tool"
 
 // filterExampleAnnotation holds the arguments of a list command's example
@@ -223,6 +239,10 @@ Flags:
 // given with --yes or at the prompt.
 var rootArgs = map[string]bool{"project_id": true, "region": true, "confirmed": true}
 
+// newTreeCmds builds the command trees from the registry's CLISpecs. A
+// group that is an engine command of root (evo deploy) gets the commands
+// of its tools as subcommands, beside its own action (spec.md R7): no
+// second root command of that name.
 func newTreeCmds(root *cobra.Command, reg *tools.Registry) []*cobra.Command {
 	var out []*cobra.Command
 	for _, g := range treeGroupsOf(reg) {
@@ -306,7 +326,7 @@ var (
 // flagArgs are the tool arguments that become flags: everything in the
 // schema that is not positional and not served by the root.
 func (c treeCmd) flagArgs(t tools.Tool) []param {
-	if c.Tool != "" && c.Tool == t.Name {
+	if !t.Decl.External && c.Tool != "" && c.Tool == t.Name {
 		flagArgsCacheMu.RLock()
 		cached, ok := flagArgsCache[c.Tool]
 		flagArgsCacheMu.RUnlock()
@@ -327,7 +347,7 @@ func (c treeCmd) flagArgs(t tools.Tool) []param {
 		}
 		out = append(out, p)
 	}
-	if c.Tool != "" && c.Tool == t.Name {
+	if !t.Decl.External && c.Tool != "" && c.Tool == t.Name {
 		flagArgsCacheMu.Lock()
 		flagArgsCache[c.Tool] = out
 		flagArgsCacheMu.Unlock()
@@ -354,32 +374,53 @@ type treeLeafKey struct {
 	lang string
 }
 
+// A leaf shares only immutable metadata. Each command gets its own flags,
+// values, annotations and completions bound to its registry.
 type treeLeafStatic struct {
-	pos      []positional
-	use      string
-	useParts []string
-	useArgs  string
-	minArgs  int
-	maxArgs  int
-	short    string
-	long     string
-	flagArgs []param
+	pos           []positional
+	use           string
+	useArgs       string
+	minArgs       int
+	maxArgs       int
+	short         string
+	long          string
+	flagArgs      []param
+	flags         []treeFlagSpec
+	flagNames     map[string]string // flag to tool argument, for completion
+	filters       []string          // flag names only, excluding positional filters
+	filterExample string
 }
 
 var (
 	treeLeafCacheMu sync.RWMutex
-	treeLeafCache   = map[treeLeafKey]treeLeafStatic{}
+	treeLeafCache   = map[treeLeafKey]*treeLeafStatic{}
 )
 
-func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
+func getTreeLeafStatic(c treeCmd, t tools.Tool) *treeLeafStatic {
 	lang := i18n.Lang()
+	// Embedded declarations ship with the binary. Only --modules can
+	// supply different schemas under the same name in another registry.
+	if t.Decl.External && !t.Decl.Embedded {
+		return buildTreeLeafStatic(c, t, lang)
+	}
 	key := treeLeafKey{tool: t.Name, lang: lang}
 	treeLeafCacheMu.RLock()
-	if cached, ok := treeLeafCache[key]; ok {
-		treeLeafCacheMu.RUnlock()
-		return cached
-	}
+	meta := treeLeafCache[key]
 	treeLeafCacheMu.RUnlock()
+	if meta != nil {
+		return meta
+	}
+
+	treeLeafCacheMu.Lock()
+	defer treeLeafCacheMu.Unlock()
+	if meta = treeLeafCache[key]; meta == nil {
+		meta = buildTreeLeafStatic(c, t, lang)
+		treeLeafCache[key] = meta
+	}
+	return meta
+}
+
+func buildTreeLeafStatic(c treeCmd, t tools.Tool, lang string) *treeLeafStatic {
 	pos := parsePositionals(c.Args)
 	use := []string{c.Verb}
 	minArgs, maxArgs := 0, 0
@@ -428,13 +469,15 @@ func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
 		}
 	}
 	if maxArgs < 0 {
-		long += i18n.T("\nevo flags (--json, --yes, --dry-run, --profile) go before the arguments: everything after the first one is passed to the tool as is.",
-			"\nФлаги evo (--json, --yes, --dry-run, --profile) ставятся перед аргументами: всё после первого аргумента передаётся инструменту как есть.")
+		if lang == i18n.RU {
+			long += "\nФлаги evo (--json, --yes, --dry-run, --profile) ставятся перед аргументами: всё после первого аргумента передаётся инструменту как есть."
+		} else {
+			long += "\nevo flags (--json, --yes, --dry-run, --profile) go before the arguments: everything after the first one is passed to the tool as is."
+		}
 	}
-	meta := treeLeafStatic{
+	meta := &treeLeafStatic{
 		pos:      pos,
 		use:      strings.Join(use, " "),
-		useParts: use,
 		useArgs:  strings.Join(use[1:], " "),
 		minArgs:  minArgs,
 		maxArgs:  maxArgs,
@@ -442,10 +485,152 @@ func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
 		long:     long,
 		flagArgs: c.flagArgs(t),
 	}
-	treeLeafCacheMu.Lock()
-	treeLeafCache[key] = meta
-	treeLeafCacheMu.Unlock()
+	filters := tools.ListFilters(t)
+	meta.flags, meta.flagNames = treeFlagSpecs(c, t, meta.flagArgs, filters, lang)
+	if filters == nil {
+		return meta
+	}
+	// Only registered flags belong in the filters block. A positional
+	// filter (the query of image list) already appears in the usage.
+	for _, arg := range filters {
+		name := c.flagName(arg)
+		if slices.ContainsFunc(meta.flags, func(f treeFlagSpec) bool { return f.name == name }) {
+			meta.filters = append(meta.filters, name)
+		}
+	}
+	if len(meta.filters) > 0 {
+		if lang == i18n.RU {
+			meta.long += "\n\nФильтры — отдельным блоком флагов ниже. Несколько фильтров — «и»; пустая выборка — не «в проекте нет»."
+		} else {
+			meta.long += "\n\nThe filters are a block of flags below. Several are «and»; an empty selection is not «none in the project»."
+		}
+	}
+	if samples := tools.ListFilterSamples(t); len(samples) > 0 {
+		var ex []string
+		for _, u := range use[1:] {
+			if strings.HasPrefix(u, "<") {
+				ex = append(ex, u)
+			}
+		}
+		for _, sm := range samples {
+			ex = append(ex, "--"+c.flagName(sm.Arg), sm.Value)
+		}
+		meta.filterExample = strings.Join(ex, " ")
+	}
 	return meta
+}
+
+// One spec per registered flag, including separate file flags. A secret
+// of an external tool has only the file flag, never a value flag.
+type treeFlagSpec struct {
+	name        string
+	kind        string
+	desc        string
+	defaultBool bool
+	noOptDefVal string
+}
+
+func treeFlagSpecs(c treeCmd, t tools.Tool, args []param, filters []string, lang string) ([]treeFlagSpec, map[string]string) {
+	specs := make([]treeFlagSpec, 0, len(args))
+	names := make(map[string]string, len(args))
+	add := func(name, kind, desc string) {
+		specs = append(specs, treeFlagSpec{name: name, kind: kind, desc: desc})
+	}
+	for _, p := range args {
+		name := c.flagName(p.Name)
+		names[name] = p.Name
+		desc, ru := flagDescForLang(t, p, lang)
+		// The notes follow the language of the description they extend.
+		note := func(en, ruNote string) string {
+			if ru {
+				return ruNote
+			}
+			return en
+		}
+		if c.Pairs[p.Name] {
+			add(name, "array", desc+note(" (key=value, repeatable; the value may contain '='. "+
+				"key=- reads the value from stdin (one field at most), key=@file from a file, its trailing newline trimmed: "+
+				"use these for passwords, so the value stays out of the command line and the shell history)",
+				" (поле=значение, флаг повторяется; значение может содержать '='. "+
+					"поле=- читает значение из stdin (не больше одного поля), поле=@файл — из файла без завершающего перевода строки: "+
+					"так пароль не попадает в командную строку и историю оболочки)"))
+			continue
+		}
+		if t.Decl.External {
+			switch {
+			case c.SecretFiles[p.Name]:
+				add(secretFileFlag(name), "string", desc+note(" (file or '-' for stdin)", " (файл или '-' для stdin)"))
+				continue
+			case p.Type == "object":
+				add(secretFileFlag(name), "string", note("JSON file or '-' for stdin", "Файл JSON или '-' для stdin"))
+			case p.Type == "integer" || p.Type == "boolean":
+				// Parse values ourselves: pflag errors echo the supplied value.
+				flag := treeFlagSpec{name: name, kind: "string", desc: desc}
+				if p.Type == "boolean" {
+					flag.noOptDefVal = "true"
+				}
+				specs = append(specs, flag)
+				continue
+			case p.Type == "array":
+				add(name, "array", desc+note(" (repeatable)", " (флаг повторяется)"))
+				continue
+			}
+		}
+		if c.SecretFiles[p.Name] {
+			file := secretFileFlag(name)
+			// The pair is one argument: the file flag points at the value
+			// flag instead of repeating its description (and its
+			// "required"), and the value flag names the safer way.
+			add(file, "string", note("--"+name+" from a file, its trailing newline trimmed ('-' reads stdin: until EOF, or one line without echo on a terminal), instead of --"+name,
+				"--"+name+" из файла без завершающего перевода строки ('-' — из stdin: до EOF, на терминале — строка без эха), вместо --"+name))
+			desc = strings.TrimSuffix(desc, ".") + note(". Or --"+file+", safer: the value stays out of the command line and the shell history",
+				". Или --"+file+" — безопаснее: значение не попадёт в командную строку и историю оболочки")
+		}
+		if c.Files[p.Name] {
+			add(name, "string", note("A file with the value ('-' reads stdin until EOF: Ctrl-D on a terminal). ", "Файл со значением ('-' — из stdin до EOF: на терминале — Ctrl-D). ")+desc)
+			continue
+		}
+		switch p.Type {
+		case "boolean":
+			// An argument the tool takes as true when absent defaults to
+			// true here too: the help says "(default true)" and
+			// --x=false turns it off. An unset flag still goes to the
+			// tool as nothing (treeArgs takes changed flags only).
+			on, _ := p.Default.(bool)
+			switch {
+			case on:
+				desc = defaultTrueRE.ReplaceAllString(desc, "") + note(" To turn off: --"+name+"=false", " Выключить: --"+name+"=false")
+			case slices.Contains(filters, p.Name):
+				// A filter of «yes» or «no»: «no» is --x=false, not
+				// --x false (FB182-2).
+				desc += note(" (false is given as --"+name+"=false)", " (false задаётся так: --"+name+"=false)")
+			}
+			specs = append(specs, treeFlagSpec{name: name, kind: "boolean", desc: desc, defaultBool: on})
+		case "array":
+			add(name, "array", desc+note(" (repeatable, or comma-separated)", " (флаг повторяется или значения через запятую)"))
+		default:
+			add(name, p.Type, desc)
+		}
+	}
+	return specs, names
+}
+
+func (f treeFlagSpec) register(fs *pflag.FlagSet) {
+	switch f.kind {
+	case "integer":
+		fs.Int(f.name, 0, f.desc)
+	case "number":
+		fs.Float64(f.name, 0, f.desc)
+	case "boolean":
+		fs.Bool(f.name, f.defaultBool, f.desc)
+	case "array":
+		fs.StringArray(f.name, nil, f.desc)
+	default:
+		fs.String(f.name, "", f.desc)
+		if f.noOptDefVal != "" {
+			fs.Lookup(f.name).NoOptDefVal = f.noOptDefVal
+		}
+	}
 }
 
 func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
@@ -465,6 +650,10 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 				msg := fmt.Sprintf(i18n.T("%s: want %s, got %d argument(s)", "%s: нужно %s, передано аргументов: %d"),
 					cmd.CommandPath(), meta.useArgs, len(args))
 				if maxArgs >= 0 && len(args) > maxArgs {
+					// A value whose flag was left out reads as one more
+					// argument (dogfood 1.2.0, a zone after the name
+					// without --region): counted, not repeated — it may
+					// be a secret (#2334).
 					msg += i18n.Tf("; extra arguments: %d — a flag left out?", "; лишних аргументов: %d — пропущен флаг?",
 						len(args)-maxArgs)
 				}
@@ -474,103 +663,34 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		},
 	}
 
+	fs := cmd.Flags()
 	if maxArgs < 0 {
 		// Everything after the fixed arguments belongs to the tool
 		// (kubectl get pods -n x): stop parsing flags at the first argument.
 		// evo's own flags go before it.
-		cmd.Flags().SetInterspersed(false)
+		fs.SetInterspersed(false)
 	}
 
-	flagArgs := meta.flagArgs
-	for _, p := range flagArgs {
-		name := c.flagName(p.Name)
-		desc, ru := flagDesc(t, p)
-		// The notes follow the language of the description they extend.
-		note := func(en, ruNote string) string {
-			if ru {
-				return ruNote
-			}
-			return en
-		}
-		if c.Pairs[p.Name] {
-			cmd.Flags().StringArray(name, nil, desc+note(" (key=value, repeatable; the value may contain '='. "+
-				"key=- reads the value from stdin (one field at most), key=@file from a file, its trailing newline trimmed: "+
-				"use these for passwords, so the value stays out of the command line and the shell history)",
-				" (поле=значение, флаг повторяется; значение может содержать '='. "+
-					"поле=- читает значение из stdin (не больше одного поля), поле=@файл — из файла без завершающего перевода строки: "+
-					"так пароль не попадает в командную строку и историю оболочки)"))
-			continue
-		}
-		if c.SecretFiles[p.Name] {
-			file := secretFileFlag(name)
-			// The pair is one argument: the file flag points at the value
-			// flag instead of repeating its description (and its
-			// "required"), and the value flag names the safer way.
-			cmd.Flags().String(file, "", note("--"+name+" from a file, its trailing newline trimmed ('-' reads stdin: until EOF, or one line without echo on a terminal), instead of --"+name,
-				"--"+name+" из файла без завершающего перевода строки ('-' — из stdin: до EOF, на терминале — строка без эха), вместо --"+name))
-			desc = strings.TrimSuffix(desc, ".") + note(". Or --"+file+", safer: the value stays out of the command line and the shell history",
-				". Или --"+file+" — безопаснее: значение не попадёт в командную строку и историю оболочки")
-		}
-		if c.Files[p.Name] {
-			cmd.Flags().String(name, "", note("A file with the value ('-' reads stdin until EOF: Ctrl-D on a terminal). ", "Файл со значением ('-' — из stdin до EOF: на терминале — Ctrl-D). ")+desc)
-			continue
-		}
-		switch p.Type {
-		case "integer":
-			cmd.Flags().Int(name, 0, desc)
-		case "number":
-			cmd.Flags().Float64(name, 0, desc)
-		case "boolean":
-			// An argument the tool takes as true when absent defaults to
-			// true here too: the help says "(default true)" and
-			// --x=false turns it off. An unset flag still goes to the
-			// tool as nothing (treeArgs takes changed flags only).
-			on, _ := p.Default.(bool)
-			switch {
-			case on:
-				desc = defaultTrueRE.ReplaceAllString(desc, "") + note(" To turn off: --"+name+"=false", " Выключить: --"+name+"=false")
-			case slices.Contains(tools.ListFilters(t), p.Name):
-				desc += note(" (false is given as --"+name+"=false)", " (false задаётся так: --"+name+"=false)")
-			}
-			cmd.Flags().Bool(name, on, desc)
-		case "array":
-			cmd.Flags().StringArray(name, nil, desc+note(" (repeatable, or comma-separated)", " (флаг повторяется или значения через запятую)"))
-		default:
-			cmd.Flags().String(name, "", desc)
-		}
+	for _, f := range meta.flags {
+		f.register(fs)
 	}
-	noEmptyScope(cmd.Flags())
-	if filters := tools.ListFilters(t); filters != nil {
-		grouped := false
-		for _, a := range filters {
-			if cmd.Flags().Lookup(c.flagName(a)) != nil {
-				_ = cmd.Flags().SetAnnotation(c.flagName(a), filterFlagAnnotation, []string{"true"})
-				grouped = true
-			}
-		}
-		if grouped {
-			cmd.Long += "\n\n" + i18n.T("The filters are a block of flags below. Several are «and»; an empty selection is not «none in the project».",
-				"Фильтры — отдельным блоком флагов ниже. Несколько фильтров — «и»; пустая выборка — не «в проекте нет».")
-		}
-		if samples := tools.ListFilterSamples(t); len(samples) > 0 {
-			var ex []string
-			for _, u := range meta.useParts[1:] {
-				if strings.HasPrefix(u, "<") {
-					ex = append(ex, u)
-				}
-			}
-			for _, sm := range samples {
-				ex = append(ex, "--"+c.flagName(sm.Arg), sm.Value)
-			}
-			cmd.Annotations[filterExampleAnnotation] = strings.Join(ex, " ")
-		}
+	noEmptyScope(fs)
+	for _, name := range meta.filters {
+		_ = fs.SetAnnotation(name, filterFlagAnnotation, []string{"true"})
+	}
+	if meta.filterExample != "" {
+		cmd.Annotations[filterExampleAnnotation] = meta.filterExample
 	}
 
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		callArgs, err := treeArgs(cmd, c, t, pos, flagArgs, args)
+		callArgs, err := treeArgs(cmd, c, t, pos, meta.flagArgs, args)
 		if err != nil {
 			return err
 		}
+		// The tool's own check of the arguments (tools.CheckArgs, spec.md
+		// REQ-8), before the preview: its refusal is the one the tool
+		// gives, as every refusal of a tool is shown. Hints name flags
+		// and positionals, not inputSchema (G130-35).
 		hints := treeCommandHints(cmd, c)
 		if err := checkGlobalProjectID(hints); err != nil {
 			return err
@@ -603,10 +723,9 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		}
 		return c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
 	}
-	flags := make(map[string]string, len(flagArgs))
-	for _, p := range flagArgs {
-		flags[c.flagName(p.Name)] = p.Name
-	}
+	// Tab: the values of the arguments that name a resource (release plan
+	// 1.5), as the registry declares them.
+	flags := meta.flagNames
 	registerFlagCompletions(reg, cmd, t.Name, flags)
 	markTabRequired(cmd, t, flags)
 	registerFlagHints(reg, cmd, t, flags)
@@ -642,8 +761,12 @@ var defaultTrueRE = regexp.MustCompile(` ?\(default:? true\)`)
 // of the argument when the CLI speaks Russian and there is one (ru is then
 // true), the schema's English description otherwise.
 func flagDesc(t tools.Tool, p param) (desc string, ru bool) {
+	return flagDescForLang(t, p, i18n.Lang())
+}
+
+func flagDescForLang(t tools.Tool, p param, lang string) (desc string, ru bool) {
 	desc = p.Description
-	if i18n.Lang() == i18n.RU {
+	if lang == i18n.RU {
 		if s := t.ArgDescriptionsRU[p.Name]; s != "" {
 			desc, ru = s, true
 		}
@@ -704,6 +827,11 @@ var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 
 // treeArgs turns positionals and changed flags into the tool's arguments.
 func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, flagArgs []param, args []string) (map[string]any, error) {
+	if op := t.Decl.Op; t.Decl.External && op != nil {
+		if err := checkExternalStdin(cmd, "", slices.Concat(op.SecretArgs, op.ObjectArgs)); err != nil {
+			return nil, err
+		}
+	}
 	out := map[string]any{}
 	i := 0
 	for _, p := range pos {
@@ -737,6 +865,16 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 	}
 	for _, p := range flagArgs {
 		name := c.flagName(p.Name)
+		if t.Decl.External {
+			v, set, err := externalFlag(cmd, p, name, c.SecretFiles[p.Name])
+			if err != nil {
+				return nil, err
+			}
+			if set {
+				out[p.Name] = v
+			}
+			continue
+		}
 		if c.SecretFiles[p.Name] && cmd.Flags().Changed(secretFileFlag(name)) {
 			v, err := secretFileArg(cmd, name)
 			if err != nil {
@@ -802,7 +940,7 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		out[p.Name] = v
 	}
 	if flagConfirmPreview != "" {
-		if !hasPreviewTokenPattern(t) {
+		if !hasPreviewToken(t) {
 			return nil, clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
@@ -813,7 +951,9 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 	for _, p := range schemaParams(t) {
 		if _, ok := out[p.Name]; p.Required && !ok {
 			flag := "--" + c.flagName(p.Name)
-			if c.SecretFiles[p.Name] {
+			if t.Decl.External && c.SecretFiles[p.Name] {
+				flag = secretFileFlag(flag)
+			} else if c.SecretFiles[p.Name] {
 				flag = i18n.Tf("%s or --%s", "%s или --%s", flag, secretFileFlag(c.flagName(p.Name)))
 			}
 			missing = append(missing, flag)
@@ -827,14 +967,84 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 	return out, nil
 }
 
-// hasPreviewTokenPattern reports whether the tool schema accepts preview_token
-// via patternProperties (without exposing it in the main properties list).
-func hasPreviewTokenPattern(t tools.Tool) bool {
-	if props, _ := t.InputSchema["properties"].(map[string]any); props != nil && props["preview_token"] != nil {
-		return true
+// Check all external file sources before reading any of them. A second
+// consumer would see EOF and the first could receive the wrong secret.
+func checkExternalStdin(cmd *cobra.Command, argsFile string, fileArgs []string) error {
+	used := argsFile == "-"
+	for _, name := range fileArgs {
+		flag := cmd.Flags().Lookup(secretFileFlag(strings.ReplaceAll(name, "_", "-")))
+		if flag == nil || !flag.Changed || flag.Value.String() != "-" {
+			continue
+		}
+		if used {
+			return clerrors.New(clerrors.CodeUsage, i18n.T("Only one file flag can read from stdin", "Только один файловый флаг может читать из stdin"), "")
+		}
+		used = true
 	}
-	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
-	return patterns != nil && patterns["^preview_token$"] != nil
+	return nil
+}
+
+func externalFile(path string, stdin io.Reader) ([]byte, error) {
+	if path != "-" {
+		return config.ReadFileNoFollowLimit(path, 64<<10)
+	}
+	data, err := io.ReadAll(io.LimitReader(stdin, (64<<10)+1))
+	if err != nil || len(data) > 64<<10 {
+		return nil, externalArgError("file")
+	}
+	return data, nil
+}
+
+func externalFlag(cmd *cobra.Command, p param, name string, secret bool) (any, bool, error) {
+	flags := cmd.Flags()
+	file := secretFileFlag(name)
+	if (secret || p.Type == "object") && flags.Changed(file) {
+		if flags.Changed(name) {
+			return nil, false, externalArgError(p.Name)
+		}
+		path, _ := flags.GetString(file)
+		if secret && path == "-" && cmd.InOrStdin() == os.Stdin && stdinIsTerminal() {
+			s, err := secretFileArg(cmd, name)
+			if err != nil {
+				return nil, false, externalArgError(p.Name)
+			}
+			return s, true, nil
+		}
+		data, err := externalFile(path, cmd.InOrStdin())
+		if err != nil {
+			return nil, false, externalArgError(p.Name)
+		}
+		if secret {
+			s := secretText(string(data))
+			if s == "" {
+				return nil, false, externalArgError(p.Name)
+			}
+			return s, true, nil
+		}
+		v, err := externalArg(p, string(data))
+		return v, true, err
+	}
+	if !flags.Changed(name) {
+		return nil, false, nil
+	}
+	if secret {
+		return nil, false, externalArgError(p.Name)
+	}
+	if p.Type == "array" {
+		values, _ := flags.GetStringArray(name)
+		list := make([]any, len(values))
+		for i, v := range values {
+			list[i] = v
+		}
+		return list, true, nil
+	}
+	v, err := externalArg(p, flags.Lookup(name).Value.String())
+	return v, true, err
+}
+
+func hasPreviewToken(t tools.Tool) bool {
+	props, _ := t.InputSchema["properties"].(map[string]any)
+	return props["preview_token"] != nil
 }
 
 // pairsArg turns repeated key=value flags into an object. The value is
@@ -849,6 +1059,8 @@ func pairsArg(ctx context.Context, stdin io.Reader, prompt io.Writer, flag strin
 		k, val, ok := strings.Cut(v, "=")
 		k = strings.TrimSpace(k)
 		if !ok || k == "" {
+			// The pair is named by its number: a typo in the separator
+			// (admin_password:<secret>) puts the secret where it goes (#2420).
 			return nil, clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("--%s number %d: want key=value", "--%s номер %d: нужно поле=значение", flag, i+1),
 				i18n.Tf("Example: --%[1]s hostname=web-01; a password from a file or stdin: --%[1]s admin_password=@./admin.pass or --%[1]s admin_password=-; the fields of an image: evo image get <image>.",
@@ -918,6 +1130,13 @@ type secretRef struct {
 	hint   string // the hint when the file was not read
 }
 
+// read reads the value: the text, through secretText. On a terminal, stdin
+// is one line, not echoed, after the prompt — not a silent wait for Ctrl-D
+// with the secret on the screen; otherwise it is read until EOF. No value
+// (nothing left after secretText) is an error: an empty file or stdin is a
+// mistake (a file not yet written, a pipe that failed), not a secret, and
+// would otherwise reach the handler as no value at all (Fable audit,
+// REL12-9); an empty value on purpose is given literally (--meta k=).
 func (r secretRef) read(ctx context.Context, stdin io.Reader, prompt io.Writer) (string, error) {
 	text, err := r.readRaw(ctx, stdin, prompt)
 	if err != nil {
@@ -1070,6 +1289,18 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	// sanitized (output.SanitizeCell).
 	if m, ok := v.(map[string]any); ok {
 		delete(m, "_untrusted")
+		if answer, ok := m["module_answer"].(map[string]any); ok {
+			if items, ok := answer["items"].([]any); ok {
+				// Module lists already contain the schema's projection.
+				// Keep all its fields, including those past the default cap.
+				view.Columns = scalarColumns(items)
+				renderList(p, w, items, view)
+				if token, _ := answer["next_page_token"].(string); token != "" {
+					fmt.Fprintln(w, "next_page_token:", output.SanitizeCell(token))
+				}
+				return nil
+			}
+		}
 		if view.Tool == "dns_record_delete" && m["next_tool"] == "dns_record_get" {
 			args, _ := m["next_args"].(map[string]any)
 			id, _ := args["record_id"].(string)
@@ -1204,6 +1435,10 @@ func dnsUnlinkLabels(m map[string]any) {
 	}
 }
 
+// renderVMCard shows vm_get: with diagnose, its one result first — a
+// person reads the first line, and «not everything was checked» is never
+// below a table that looks fine («Риск», conclusion 209, У2); then every
+// field, as the generic table shows a resource.
 func renderVMCard(p *output.Printer, w io.Writer, text string) error {
 	var a struct {
 		Result string `json:"result"`
@@ -1259,6 +1494,11 @@ func selectionLine(v any) (line string, empty bool) {
 	return i18n.Tf("Selection: %s — %d%s", "Отбор: %s — %d%s", strings.Join(parts, ", "), int(count), of), false
 }
 
+// refValue is the value of key k of m for a person: a reference "<x>_id"
+// whose thing the answer names ("<x>_name", else "<x>", beside it) reads
+// «name (id)» (release plan 1.6, «Линия CLI»; audits/cli-ids-1.6.md §7):
+// a bare UUID does not say which subnet or zone it is. The JSON answer
+// keeps both fields as they are.
 func refValue(m map[string]any, k string) any {
 	id, _ := m[k].(string)
 	if id == "" {
@@ -1405,6 +1645,17 @@ func renderGroupRules(p *output.Printer, groups []any) {
 // ensures heterogeneous lists (e.g. accepted keys followed by rejected rows
 // with an "error" field) keep their diagnostic column.
 func autoColumns(rows []any) []string {
+	cols := scalarColumns(rows)
+	if len(cols) <= maxAutoColumns {
+		return cols
+	}
+	if slices.Contains(cols[maxAutoColumns:], "error") {
+		cols[maxAutoColumns-1] = "error"
+	}
+	return cols[:maxAutoColumns]
+}
+
+func scalarColumns(rows []any) []string {
 	scalar := map[string]bool{}
 	for _, r := range rows {
 		m, ok := r.(map[string]any)
@@ -1435,24 +1686,6 @@ func autoColumns(rows []any) []string {
 	}
 	sort.Strings(rest)
 	cols = append(cols, rest...)
-	if len(cols) > maxAutoColumns {
-		hasError := false
-		for _, c := range cols[:maxAutoColumns] {
-			if c == "error" {
-				hasError = true
-				break
-			}
-		}
-		if !hasError {
-			for _, c := range cols[maxAutoColumns:] {
-				if c == "error" {
-					cols[maxAutoColumns-1] = "error"
-					break
-				}
-			}
-		}
-		cols = cols[:maxAutoColumns]
-	}
 	return cols
 }
 

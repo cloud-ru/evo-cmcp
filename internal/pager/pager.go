@@ -1,6 +1,18 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package pager reads every page of a Cloud.ru list. A list answers a page
+// and a next-page token (next_page_token or nextPageToken, as the
+// service's specification names it); the next request sends the token back
+// (page_token or pageToken). Reading only the first page lost resources
+// from the list tools and let a create tool miss a taken name (#98).
+//
+// A list read only in part is an error, never a shorter list: evo deletes
+// what is left over (destroy, cleanup), checks a name, counts quotas and
+// money from it. The errors of this package say that the list is not
+// complete and why; every client of a token or an offset list uses them
+// (break r4, R4-2…R4-8).
 package pager
 
 import (
@@ -12,8 +24,8 @@ import (
 	"slices"
 	"strings"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // MaxPages bounds a list that never ends. Past it the read fails rather
@@ -44,6 +56,15 @@ func All(what string, fetch func(token string) (next string, err error)) error {
 	return nil
 }
 
+// AllUntilEmpty reads as All does, at most max pages, and a page without
+// items ends the list whatever token it names — the first page too: an
+// empty list. Only for the Organization API (/v3/customers, /v3/projects),
+// which past its last item answers empty pages, each with a new token
+// (acceptance B-5, 06.11; IAM-10). Another API's empty page may stand
+// before the rest of its list, and ending there would cut it with exit 0,
+// so All does not stop at one (TestPager_AllUntilEmptyOnlyForTheOrganizationAPI
+// holds every call to the Organization API). fetch returns the number of
+// items of its page too.
 func AllUntilEmpty(what string, max int, fetch func(token string) (next string, items int, err error)) error {
 	more, err := Upto(max, func(token string) (string, error) {
 		next, items, err := fetch(token)
@@ -212,6 +233,8 @@ func IsIncomplete(err error) bool {
 	return stderrors.Is(err, errIncomplete)
 }
 
+// Incomplete is the error of a list read only in part: API_ERROR, as
+// billing answered a broken page sequence before (QA-2).
 func Incomplete(why string) *clierrors.CLIError {
 	return IncompleteWithCause(why, nil)
 }

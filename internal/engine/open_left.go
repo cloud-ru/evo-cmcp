@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -8,11 +9,18 @@ import (
 	"fmt"
 	"strings"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 )
+
+// A rule a person or a tool added to the group of a VM (sg_rule_create,
+// open_ports, the console) is not the deployment's: destroy does not
+// delete it, and a port open to the whole internet would outlive the VM
+// unseen («Риск», conclusion 146, У4). The preview of every delete of a VM
+// says what stays open to the internet in the VM's groups — a fact, not an
+// advice to delete: in a shared group other VMs use those rules.
 
 // MaxOpenLeftRules is how many rules of a group the preview names.
 const MaxOpenLeftRules = 10
@@ -210,7 +218,7 @@ func (o *OpenLeft) Lines() []string {
 func ClosingRules(planned []sgrules.Planned) map[string]bool {
 	closing := map[string]bool{}
 	for _, p := range planned {
-		if p.KeptFor == "" && p.Rule.ID != "" {
+		if p.KeptFor == "" && p.ManualCheck == "" && p.Rule.ID != "" {
 			closing[p.Rule.ID] = true
 		}
 	}

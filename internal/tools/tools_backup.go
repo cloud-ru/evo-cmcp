@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -14,15 +15,20 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+// The backups of VMs and disks (wave В5, docs/internal/briefs/backups.md):
+// a resource of its own, with its own id and list, of two kinds of source.
+// The facts the brief stands on are of the published compute specification;
+// what one run only showed is not in a text of these tools.
 
 // backupStates are the states of a backup (BackupState of the
 // specification; the list names them CheckpointState).
@@ -170,8 +176,21 @@ func backupTagNames(v any) []any {
 	return out
 }
 
+// restoreWindow is how long after a restore the preview of backup_delete
+// warns that the platform may still refuse the delete: one run of Г-16 saw
+// the refusal for up to about six minutes after the restore was asked for,
+// while the backup read created (a hypothesis until the third run).
 const restoreWindow = 10 * time.Minute
 
+// planBackupDelete plans the delete of a backup (D106; D26, D61, D74, D103).
+// A backup is data: what it held is lost with it. The preview names the
+// backup, its source and whether the source still exists — a backup of a
+// resource that is gone is the last copy of its data («Риск», conclusion
+// 164, У3а) — the backups that name it as their full one, whose fate evo has
+// not seen (У3б), and a restore of the last minutes, which the platform
+// does not let a delete through while it runs. That refusal, seen after the
+// consent, is an error with its cause and the same call again, not a
+// failure of the delete.
 func (s *Registry) planBackupDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	const tool = "backup_delete"
 	id := stringArg(args, "backup_id")
@@ -229,16 +248,28 @@ func (s *Registry) planBackupDelete(ctx context.Context, args map[string]any) (*
 		warnings = append(warnings, i18n.T("a restore from this backup was asked for in the last minutes: while it runs, the platform refuses the delete, though the backup reads created",
 			"восстановление из этой копии запрошено в последние минуты: пока оно идёт, платформа отвергает удаление, хотя копия числится готовой"))
 	}
+	// The backups whose full one this is (parent_full_backup_id: a field
+	// both runs of Г-16 saw, the specification does not name), read in the
+	// project of the backup — not the call's, which a key of the
+	// organization may name otherwise («Риск», 164, У3). A backup that
+	// does not name its project: the preview says they were not checked.
 	project, _ := card["project_id"].(string)
 	if project == "" {
 		will["dependent_backups_checked"] = false
 		warnings = append(warnings, i18n.T("the backup does not name its project, so evo did not check which backups name it as their full one",
 			"копия не называет свой проект — какие копии называют её своей полной, evo не проверил"))
 	} else if all, err := api.ListBackups(ctx, project); err != nil && apiStatus(err) == http.StatusForbidden {
+		// A key with the right to delete and none to list: a refusal of
+		// the right, not a fault a repeat clears — the question says what
+		// was not checked and what follows (FB19I-24 (в); «Риск», 188,
+		// У1, У2).
 		will["dependent_backups_checked"] = false
 		warnings = append(warnings, i18n.T("the key may not list the backups of the project, so evo did not check which backups name this one as their full one; whether such backups stay and can still be restored from once this one is deleted, is not known",
 			"ключу не разрешено читать список копий проекта — какие копии называют эту своей полной, evo не проверил; останутся ли такие копии и можно ли будет восстановить из них после удаления этой — неизвестно"))
 	} else if err != nil && apiStatus(err) == http.StatusUnauthorized {
+		// The key was not accepted: the delete would fail as well — a
+		// refusal before the question, with what to check, not a repeat
+		// («Риск», 188, У1).
 		return nil, clierrors.Wrap(clierrors.CodeAPIError,
 			i18n.Tf("backup %s: Cloud.ru did not accept the key when evo read the backups of the project (HTTP 401); nothing was sent", "копия %s: Cloud.ru не принял ключ при чтении списка копий проекта (HTTP 401); ничего не отправлено", id),
 			clierrors.TokenRejectedHint(), err)
@@ -266,6 +297,16 @@ func (s *Registry) planBackupDelete(ctx context.Context, args map[string]any) (*
 	return p, nil
 }
 
+// backupDeleteRefused is the answer of a DELETE the platform refused. A
+// restore under way (backup_restore_in_progress, one run of Г-16): the
+// backup is not deleted, the same call again — without the consent, which
+// does not carry over (R-85) — once the restore ends, no new reason
+// («Риск», conclusion 164, answer 2). Not ready (backup_not_ready): the
+// runs saw it on a repeat of a delete only, and a backup still being
+// created may be refused with it too — the backup is read: deleting is a
+// delete under way (D61), gone is already_deleted, any other state an
+// error that names it and the way on («Риск», 164, У1). Any other refusal
+// is the delete's own (deleteFailed).
 func backupDeleteRefused(ctx context.Context, tool, id string, args map[string]any, err error, s *Registry,
 	read func(context.Context) (map[string]any, error)) (string, bool) {
 	switch platformCode(err) {
@@ -310,15 +351,30 @@ func backupGetNext(id string) map[string]any {
 	return map[string]any{"backup_id": id, "next_tool": "backup_get", "next_args": map[string]any{"backup_id": id}}
 }
 
+// backupWaitLimit is how long backup_create waits for its backup in the CLI:
+// a VM's took about ten minutes in both runs of Г-16, a disk's about one
+// (docs/internal/briefs/backups.md); over MCP the call's budget ends it
+// first (D69) and the answer names backup_get as the next step.
 var backupWaitLimit = 20 * time.Minute
 
-// backupSourceOf is the source of backup_create as it is before the
+// backupSourceInfo is the source of backup_create as it is before the
 // question: its kind as the API names it, id, name, zone, its size in GB (of
 // a VM, the sum of its disks) and how many disks. A source that is not
 // there is NOT_FOUND, its read's error.
 type backupSourceInfo struct {
 	kind, id, name, zone, state string
 	sizeGB, disks               int
+	sizeKnown                   bool
+}
+
+// diskSizeGB accepts only positive whole GB that fit in an int. The
+// exclusive upper bound is a power of two, exactly representable as float64.
+func diskSizeGB(v any) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f != math.Trunc(f) || f >= float64(math.MaxInt+1) {
+		return 0, false
+	}
+	return int(f), true
 }
 
 func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any) (*backupSourceInfo, error) {
@@ -330,10 +386,13 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 		src := &backupSourceInfo{kind: "disk", id: id, disks: 1}
 		src.name, _ = d["name"].(string)
 		src.state, _ = d["state"].(string)
+		// The backup goes to the call's project: a disk of another one, by
+		// the project its card names, is refused, so the project of the
+		// write is the source's (the audit of #1544, С2).
 		if pid, _ := d["project_id"].(string); pid != "" && !sameCallProject(ctx, pid, eng.Config.ProjectID) {
 			return nil, backupSourceElsewhere("disk", "диск", id, eng.Config.ProjectID)
 		}
-		src.sizeGB = int(numberOf(d["size"]))
+		src.sizeGB, src.sizeKnown = diskSizeGB(d["size"])
 		if z, ok := nameOf(d["availability_zone"]).(string); ok {
 			src.zone = z
 		}
@@ -356,18 +415,28 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 	if err != nil {
 		return nil, err
 	}
+	allSizesKnown := true
 	for _, d := range disks {
-		vms, _ := d["vms"].([]any)
-		for _, x := range vms {
-			if v, ok := x.(map[string]any); ok && v["id"] == id {
+		vms, _, err := diskAttachments(d)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range vms {
+			if v["id"] == id {
 				src.disks++
-				src.sizeGB += int(numberOf(d["size"]))
+				size, known := diskSizeGB(d["size"])
+				if !known || size > math.MaxInt-src.sizeGB {
+					allSizesKnown = false
+				} else {
+					src.sizeGB += size
+				}
 				if z, ok := nameOf(d["availability_zone"]).(string); ok && src.zone == "" {
 					src.zone = z
 				}
 			}
 		}
 	}
+	src.sizeKnown = src.disks > 0 && allSizesKnown
 	return src, nil
 }
 
@@ -390,6 +459,14 @@ func backupSourceNotBoth() error {
 		"передайте vm_id или disk_id, не оба: копия — одного ресурса")
 }
 
+// planBackupCreate plans the backup of a VM or a disk (wave В5, D106). Before
+// the question: the source is read (not there: NOT_FOUND), and a backup of
+// it with the same name is the answer of a repeat — already_exists with its
+// age, and the words that no new backup was made: a backup named
+// «before-change» three months old is not a backup of the resource as it
+// is now («Риск», conclusion 164, У1). The preview names how many backups of
+// the source are kept already and their size (У2): the platform keeps them
+// with no term, and each is billed.
 func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	name := stringArg(args, "name")
 	if name == "" {
@@ -398,6 +475,9 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	if err := provision.ValidName(i18n.T("backup", "резервной копии"), name); err != nil {
 		return nil, err
 	}
+	// Exactly one source, before any request («Риск», 164, probe П2): with
+	// both the call backed up the disk silently, with none it read a VM of
+	// an empty id.
 	switch vm, disk := stringArg(args, "vm_id"), stringArg(args, "disk_id"); {
 	case vm != "" && disk != "":
 		return answered(errResult(backupSourceNotBoth()), true), nil
@@ -480,6 +560,9 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		"kept":     i18n.T("until it is deleted: the platform keeps backups with no term", "пока её не удалят: платформа хранит копии бессрочно"),
 		"outlives": i18n.T("the source: a backup stays, and is billed, after its source is deleted", "исходный ресурс: копия остаётся и тарифицируется после его удаления"),
 	}
+	if !src.sizeKnown {
+		will["resource_size_gb"] = i18n.T("unknown", "неизвестно")
+	}
 	if d := req.Description; d != "" {
 		will["description"] = d
 	}
@@ -490,7 +573,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		"preview":     willPreview(engine.ResourceBackup, name, src.zone, will, []string{"resource_type", "resource_state", "type", "resource_id", "resource_name", "resource_size_gb", "resource_disks", "backups_of_resource", "backups_of_resource_size_mb", "kept", "outlives", "description", "wait"}),
 		"will_create": will,
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: req.ProjectID, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		b, err := api.CreateBackup(ctx, req)
 		id := strings.TrimSpace(stringArg(b, "id"))
 		if err != nil || id == "" {
@@ -502,6 +585,8 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 				fmt.Errorf(i18n.T("create backup: %w", "создание копии: %w"), err))
 			return backupFoundNext(text), isErr
 		}
+		// The id before the wait: Ctrl-C in the tenth minute leaves no billed
+		// backup without its id on the screen (conclusion 164, У6).
 		announce(ctx, i18n.Tf("backup %s (%s) is being made", "копия %s (%s) делается", name, quoteCloud(id)))
 		return s.backupCreated(ctx, eng, api, args, id, b)
 	}}, nil
@@ -527,6 +612,8 @@ func knownBackupSourceType(kind string) bool {
 	return kind == "disk" || kind == "virtual_machine"
 }
 
+// usableBackupID trims raw and verifies that it is a strict UUID accepted by
+// backup_get and backup_delete (D132).
 func usableBackupID(raw string) (string, bool) {
 	id := strings.TrimSpace(raw)
 	return id, isUUID(id)
@@ -564,6 +651,9 @@ type backupCreateMatch struct {
 
 func (m backupCreateMatch) total() int { return len(m.exact) + len(m.unknown) }
 
+// matchBackupCreateRows evaluates live backup rows for name against the
+// expected source (wantType, wantID). Shared by direct backup_create recovery
+// and doctor (#2517).
 func matchBackupCreateRows(rows []map[string]any, name, wantType, wantID string) backupCreateMatch {
 	var out backupCreateMatch
 	for _, row := range rows {
@@ -638,6 +728,12 @@ func resolveBackupCreateMatch(rows []map[string]any, name, wantType, wantID stri
 	}, nil
 }
 
+// backupOfTheName is the answer when a backup of the source has the name
+// already, by its state («Риск», 164, probe П1): only a backup made is
+// «exists»; one being made is the one to wait for; one in error holds
+// nothing to restore from; one being deleted is not there to rely on — the
+// call waits for it to go, or takes another name. None is a success that
+// would let an agent change the resource «under a backup» it has not got.
 func backupOfTheName(b map[string]any) (string, bool) {
 	id, ok := usableBackupID(stringArg(b, "id"))
 	if !ok {
@@ -666,6 +762,8 @@ func backupOfTheName(b map[string]any) (string, bool) {
 		map[string]any{"backup_id": id, "state": st}), true
 }
 
+// backupExists is the answer of a repeat: the backup of the source by the
+// name, its age, and that no new backup was made (conclusion 164, У1).
 func backupExists(b map[string]any, id string) string {
 	ans := map[string]any{"status": "already_exists", "backup_id": id, "name": b["name"], "state": b["status"], "created_at": b["created_at"]}
 	if at, err := time.Parse(time.RFC3339, fmt.Sprint(b["created_at"])); err == nil {
@@ -687,6 +785,9 @@ func (s *Registry) backupCreated(ctx context.Context, eng *engine.Engine, api pr
 	created := map[string]any{"backup_id": id}
 	ans := map[string]any{"backup_id": id, "created": created}
 	state, _ := b["state"].(string)
+	// The reads of the wait, when evo waited: an answer at its limit names
+	// when evo last read the backup and how many reads failed after it
+	// (waitReads, #2216; #2338).
 	var reads *waitReads
 	if boolArg(args, "wait", true) && state != "created" {
 		read := func(ctx context.Context) (string, bool, error) {
@@ -737,6 +838,10 @@ func (s *Registry) backupCreated(ctx context.Context, eng *engine.Engine, api pr
 	return toJSON(ans), false
 }
 
+// announce says msg to the person while the call goes on, in every mode of
+// the CLI: a line of progress, and in --json a {"progress": msg} line on
+// stderr, which Step leaves out (the audit of #1544, Б3); over MCP, the
+// line of progress.
 func announce(ctx context.Context, msg string) {
 	pp, ok := progressOf(ctx)
 	if !ok {
@@ -764,6 +869,16 @@ func backupFoundNext(text string) string {
 	return toJSON(m)
 }
 
+// planBackupRestore plans the restore of a disk backup into a new disk
+// (D106). Two runs of Г-16 saw it make a new disk and leave the disk of the
+// backup as it was: a billable create, not a change of what is there
+// (conclusion 164, question 1). Before the question: the backup is read
+// (gone: NOT_FOUND; not created: nothing to restore from), it is a disk's —
+// a VM's is a PR of its own — of the call's project, the name is free among
+// the project's disks, and a disk type asked for exists. The preview names
+// the new disk — its size, type and zone, each from the backup unless an
+// argument gives it — its price as disk_create's, and that the backup and
+// its disk are not changed.
 func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (*Plan, error) {
 	id, name := stringArg(args, "backup_id"), stringArg(args, "name")
 	if id == "" {
@@ -787,9 +902,17 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
 	}
+	// A restore of this backup into this name that the platform took and
+	// whose disk evo still waits for (the held record of the call): the
+	// call answers where it stands — the disk, or that it is not listed
+	// yet — and sends nothing; no new question invites a second disk
+	// («Риск», conclusion 164, У5; the probe of #1580, У1 and У2).
 	if since, ok := s.restoreHeld(ctx, eng, id, name); ok {
 		return answered(s.restoreGoesOn(ctx, eng, args, list, id, name, since)), nil
 	}
+	// A name taken before the call: refused before the question, so the
+	// disk found by the name after the request is the call's own (D49,
+	// conclusion 164, У5).
 	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, "disk_list"); refused {
 		return answered(ans, true), nil
 	}
@@ -814,6 +937,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 	}
 	r, _ := b["resource"].(map[string]any)
 	if kind, _ := r["resource_type"].(string); kind != "disk" {
+		// A VM's backup: a version of its own (docs/internal/briefs/backups.md).
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("backup %s is of a %s: evo restores a disk's backup; a VM's comes in a version of its own; nothing was sent", "копия %s — копия ресурса %s: evo восстанавливает копию диска; копия ВМ — в своей версии; ничего не отправлено", id, quoteCloud(kind)),
 			i18n.T("The Cloud.ru console restores a VM's backup.", "Копию ВМ восстанавливает консоль Cloud.ru.")),
@@ -822,6 +946,8 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 	src, _ := r["resource_state"].(map[string]any)
 	zoneID := backupZone(src)
 	if zoneID == "" {
+		// The card of the platform names no zone (cloud-e2e 226, opsevo):
+		// the list names it, in the backup's item.
 		all, err := api.ListBackups(ctx, pid)
 		if err != nil {
 			return nil, err
@@ -838,6 +964,9 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		}
 	}
 	sizeGB := int(numberOf(src["size"]))
+	// The disk the question names is read from the card: without its size
+	// or zone, the question would name a disk of 0 GB in no zone
+	// (FB19I-24 (а)) — refused before it (axis 1).
 	if sizeGB <= 0 || zoneID == "" {
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("backup %s does not name the size and the zone of its disk (resource_state), so evo cannot say what disk it would make; nothing was sent", "копия %s не называет размер и зону своего диска (resource_state) — какой диск получится, evo сказать не может; ничего не отправлено", id),
@@ -856,8 +985,14 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		typeFrom, typeName = "argument", dt
 	}
 	if typeName == "" {
+		// Neither the backup nor the call names it: the platform picks the
+		// type, and the preview says so (A19-10, #2430).
 		typeFrom = "platform"
 	}
+	// The type — the argument's or the backup's — is one the project has:
+	// a type gone from the catalogue since the backup was made is refused
+	// after the consent, so it is refused here, before the question (axis
+	// 1; Qwen review of #1580).
 	if typeName != "" {
 		dts, err := eng.Cloud.ListDiskTypes(ctx, pid)
 		if err != nil {
@@ -910,7 +1045,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			"preview": p,
 		}, nil
 	}
-	return &Plan{provenProject: provenProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: pid, provenProject: provenProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		asked := clock.Now()
 		_, err := api.RestoreBackup(ctx, id, cfg)
 		if err != nil && definiteRefusal(err) {
@@ -924,8 +1059,16 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 // (backupRestored): the call ends soon after Ctrl-C all the same.
 const restoreLookupAfterCut = 10 * time.Second
 
+// backupRestoreWait is how long backup_restore waits for its disk: two runs
+// of Г-16 saw a disk restored in seconds; the disk's own wait bounds it.
 var backupRestoreWait = diskReadyTimeout
 
+// backupRestored finds the disk the restore made — by its name, free before
+// the call; the platform's answer does not name it — and waits until it is
+// available (wait=false: one read). Two disks of the name are not chosen
+// between (conclusion 164, У5). sent is the error of the request, nil when
+// the platform took it: a lost answer is reconciled by the name too, and a
+// disk not found then may still come and be billed.
 func (s *Registry) backupRestored(ctx context.Context, eng *engine.Engine, args map[string]any, list func(context.Context) ([]map[string]any, error), backupID, name string, asked time.Time, sent error, wait bool) (string, bool) {
 	var found, before []map[string]any
 	read := func(ctx context.Context) (string, bool, error) {
@@ -938,6 +1081,10 @@ func (s *Registry) backupRestored(ctx context.Context, eng *engine.Engine, args 
 			if n, _ := d["name"].(string); n != name {
 				continue
 			}
+			// A disk of the name made before the restore was asked for is
+			// another's, not the restore's: the name and made after the
+			// request («Риск», 164, У5; FB19I-18). A disk with no time
+			// of its making is not told apart: it stays a candidate.
 			if at, err := time.Parse(time.RFC3339, fmt.Sprint(d["created_time"])); err == nil && at.Before(asked.Add(-restoreClockSkew)) {
 				before = append(before, d)
 				continue
@@ -976,6 +1123,11 @@ func (s *Registry) backupRestored(ctx context.Context, eng *engine.Engine, args 
 			"диски с именем %s, созданные до запроса восстановления по часам этой машины, — не его: %v", quoteCloud(name), ids)
 	}
 	if werr != nil {
+		// The call was cut while it looked for its disk: the restore was
+		// sent, and the disk may be made and billed all the same. It is
+		// looked for once more by its name under a context of its own, so
+		// the answer names it (as deploy's floating IP after a cut; §6,
+		// axis 3).
 		if len(found) != 1 {
 			lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLookupAfterCut)
 			_, _, _ = read(lctx)
@@ -1012,6 +1164,8 @@ func (s *Registry) backupRestored(ctx context.Context, eng *engine.Engine, args 
 	case len(found) == 0:
 		ans["status"] = "restoring"
 		if wait {
+			// When evo last read the disks and how many reads failed
+			// after it (waitReads, #2216; #2338).
 			reads.put(ans)
 		}
 		ans["note"] = i18n.Tf("The platform took the restore; the disk %s is not listed yet. The same call again sends nothing: it answers the disk's id once it is listed, or that it is not yet.",
@@ -1021,6 +1175,9 @@ func (s *Registry) backupRestored(ctx context.Context, eng *engine.Engine, args 
 	}
 	d := found[0]
 	ans["disk_id"], ans["disk"] = d["id"], d
+	// A disk with no time of its making read is told by its name only:
+	// the answer says so, not a «created» that reads as checked («Риск»,
+	// the conclusion on FB19I-18, У1).
 	if _, err := time.Parse(time.RFC3339, fmt.Sprint(d["created_time"])); err != nil {
 		ans["made_after_request"] = "unchecked"
 		ans["identity_note"] = i18n.T("the time the disk was made was not read: whether it is the restore's disk and not another of the same name, evo did not check",
@@ -1048,14 +1205,24 @@ func (s *Registry) backupRestored(ctx context.Context, eng *engine.Engine, args 
 	return toJSON(ans), false
 }
 
+// restoreClockSkew is how far the platform's clock may be behind the
+// local one when evo tells a disk made after the request from one made
+// before it (FB19I-18): a hypothesis no run has measured.
 const restoreClockSkew = 2 * time.Minute
 
+// restoreHeldLimit is how long a restore the platform took is waited for
+// by the repeats of its call: two runs of Г-16 listed a restored disk in
+// seconds; a disk not listed by then is not waited for any more. The
+// number is a hypothesis no run has measured: the third run of Г-16 checks
+// it («Риск», the conclusion on #1580).
 const restoreHeldLimit = 30 * time.Minute
 
 // restoreHeld is the start of this key's restore of backup id into name
 // that evo still waits for — its held record (heldSince, by the name too:
 // two restores of one backup are two disks).
 func (s *Registry) restoreHeld(ctx context.Context, eng *engine.Engine, id, name string) (since time.Time, ok bool) {
+	// The records are in the directory declared to the registry, where the
+	// layer of intents writes them (#1578), not in the engine's.
 	root, declared := s.stateDir()
 	if eng == nil || !declared {
 		return time.Time{}, false
@@ -1091,6 +1258,11 @@ func (s *Registry) restoreGoesOn(ctx context.Context, eng *engine.Engine, args m
 		map[string]any{"backup_id": id, "name": name}), true
 }
 
+// backupZone is the zone of the disk of a backup in its resource_state, in
+// either form the platform gives: an object availability_zone, as the
+// specification has it, or the flat availability_zone_id, as the list of
+// the backups has it (cloud-e2e 226, opsevo: the card gave neither, the
+// list the flat one); "" when it names none.
 func backupZone(state map[string]any) string {
 	if zone, ok := state["availability_zone"].(map[string]any); ok {
 		if id, _ := zone["id"].(string); id != "" {
@@ -1101,6 +1273,10 @@ func backupZone(state map[string]any) string {
 	return id
 }
 
+// backupZoneName is the name of the zone zoneID of a backup's disk: the
+// card's, when it names one, else the catalogue's — the flat id of the
+// list names none (cloud-e2e 226). "" when neither tells it: the preview
+// names the zone by its id.
 func backupZoneName(ctx context.Context, eng *engine.Engine, state map[string]any, zoneID string) string {
 	if zone, ok := state["availability_zone"].(map[string]any); ok {
 		if name, _ := zone["name"].(string); name != "" {

@@ -1,6 +1,25 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package history is the journal of changes of evo (D43): a line for each
+// end of a call that changes the cloud — what the call made or removed,
+// and what is not known of it — kept beside the records of intents
+// (internal/intent) in the same data directory. It is how evo finds again
+// what it made: a record of an intent says a call is under way or cut, a
+// line here says how it ended, and a later line of the same intent says
+// what was found of it after.
+//
+// A line holds no value of an argument: the names of the resource the
+// record of the intent holds (a name, «argument=id»), the ids of the
+// answer, the outcome and the code of an error. A secret is not in it by
+// construction, not by a mask. The file is append-only; it is not sent
+// anywhere.
+//
+// The journal of changes is not the session journal (internal/journal,
+// D46, evo diag): that one is a dogfood's record of every call, off by
+// default; this one is on always (the owner's decision of 17.11) and
+// holds the changes only.
 package history
 
 import (
@@ -14,9 +33,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // The outcomes of a line: a closed list.
@@ -24,7 +43,8 @@ const (
 	// Created: the call made a resource; ResourceID names it.
 	Created = "created"
 	// Deleted: the call removed the resource.
-	Deleted        = "deleted"
+	Deleted = "deleted"
+	// AlreadyDeleted: the resource was not there to remove (D26).
 	AlreadyDeleted = "already_deleted"
 	// Changed: the call changed a resource that was there and is there
 	// after it — a reboot, a resize, a rule of a group.
@@ -82,7 +102,9 @@ const Format = 1
 type Line struct {
 	CreateReceipt bool `json:"create_receipt,omitempty"`
 	// Format is the form of the line (Format); Append sets it.
-	Format    int    `json:"format"`
+	Format int `json:"format"`
+	// Time is when the line was written, by internal/clock: a value
+	// history gives in its answer (CLAUDE.md §5).
 	Time      string `json:"time"`
 	Tool      string `json:"tool"`
 	Surface   string `json:"surface,omitempty"`
@@ -104,8 +126,12 @@ type Line struct {
 	JobID    string `json:"job_id,omitempty"`
 	// StateDir is the folder of the state the call went with; "" for
 	// the configuration's (evo login).
-	StateDir string       `json:"state_dir,omitempty"`
-	Key      *state.Maker `json:"key,omitempty"`
+	StateDir string `json:"state_dir,omitempty"`
+	// Key is the key the call was sent with, as the record of the intent
+	// keeps it: a read by id that finds the resource gone closes the line
+	// only with that key — another key may not see it (У7, R-82). Not in
+	// the answer of history.
+	Key *state.Maker `json:"key,omitempty"`
 	// KeyFingerprint identifies the sending key locally when checking disk records.
 	KeyFingerprint string `json:"key_fingerprint,omitempty"`
 }
@@ -155,6 +181,8 @@ func writeLine(dir string, l Line, durable bool) error {
 		return errors.New(i18n.Tf("%s is not a directory of evo", "%s не является каталогом evo", dir))
 	}
 	l.Format = Format
+	// What evo writes evo reads: a text longer than a reader takes is cut,
+	// with a mark, not dropped with its line (311, У1).
 	for _, f := range []*string{&l.Tool, &l.Surface, &l.ProjectID, &l.Zone, &l.Name, &l.Target, &l.Kind, &l.Parent, &l.ResourceID, &l.Reason, &l.OperationID, &l.JobID, &l.StateDir, &l.KeyFingerprint} {
 		*f = fit(*f)
 	}
@@ -167,6 +195,10 @@ func writeLine(dir string, l Line, durable bool) error {
 	if err != nil {
 		return err
 	}
+	// A reader takes evo's form of a time only — UTC, whole seconds, as
+	// clock gives it: one width, so the order of the text is the order of
+	// the times (Астра, #2229). Lines of one second keep the order they
+	// are written in.
 	l.Time = at.UTC().Format(time.RFC3339)
 	if err := config.MkdirPrivate(dir); err != nil {
 		return err
@@ -184,6 +216,9 @@ func writeLine(dir string, l Line, durable bool) error {
 	if err != nil {
 		return err
 	}
+	// A write cut short — a kill, a full disk — leaves a line with no
+	// end: the new line starts on a line of its own, so it is read whole,
+	// and the torn bytes stay a line a reader skips (Астра, #2167).
 	line := append(data, '\n')
 	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
 		last := make([]byte, 1)
@@ -281,6 +316,25 @@ func FileOf(dir string, at time.Time) string {
 	return filepath.Join(dir, at.UTC().Format("2006-01-02")+".jsonl")
 }
 
+// Live are the lines of what may still be in the cloud, in the order of
+// lines: the reading history and the cleanup share (the ТЗ of the
+// journal, §0, 7 and 9). A line closes only on an outcome that is certain;
+// in doubt it is live («Риск», conclusion 300). Two things are live:
+//
+//   - a call whose last line is unknown, or found with no id: what it did
+//     is not known, or not where;
+//   - a resource with a line created or found and no later line that says
+//     it is gone (deleted, already_deleted, not_found) of the same kind,
+//     parent and id in the same project — a database of one cluster is
+//     not the database of the name in another (Астра, #2165). A line with no project — a call on a
+//     resource by its id, whose project the call did not know (R-82) —
+//     meets a line of any project of the same kind and id: an id names one
+//     resource; a name in two projects names two (У4).
+//
+// A line changed, error or found with no id closes nothing: a VM rebooted
+// or resized is the VM created, live until it is deleted. A line of a form
+// or an outcome a reader does not know is live: a newer evo wrote it, and
+// what it says is not this one's to drop.
 func Live(lines []Line) []Line {
 	return selectLive(lines, false)
 }
@@ -315,6 +369,10 @@ func liveMask(lines []Line, byProject bool) []bool {
 	held := map[string][]mark{} // created or found, not gone yet
 	gone := map[string][]mark{} // deleted, already_deleted, not_found
 	key := func(l Line) string { return l.Kind + "\x00" + l.Parent + "\x00" + l.ResourceID }
+	// The lines are taken in the order of their times, whatever the order
+	// of the caller's: history and the pruning find the same live, a clock
+	// turned back included — a delete written later with an earlier time
+	// is earlier (Астра, #2296). Lines of one time keep their order.
 	order := make([]int, len(lines))
 	for i := range order {
 		order[i] = i
@@ -326,6 +384,9 @@ func liveMask(lines []Line, byProject bool) []bool {
 	}
 	for _, i := range order {
 		l := lines[i]
+		// A line of a form or an outcome this reader does not know is
+		// kept, as data, and acts on no other: what it says is not
+		// this reader's to trust (Астра, #2168).
 		if l.Format != Format || !Known(l.Outcome) {
 			continue
 		}
@@ -401,11 +462,19 @@ func liveMask(lines []Line, byProject bool) []bool {
 	return mask
 }
 
+// sameProject tells two lines of one project: the same one, or a line
+// with none — a call on a resource by id, whose project the call did not
+// know (R-82); an id names one resource, whatever the project («Риск»,
+// conclusion 300, У4).
 func sameProject(a, b string) bool { return a == "" || b == "" || a == b }
 
 // cutMark ends a text cut to maxText.
 const cutMark = "…[cut]"
 
+// fit is s cut to maxText bytes, on a rune, with cutMark; s itself when it
+// fits. A text that is not UTF-8 — an argument of the CLI may be one — is
+// written quoted, its bytes escaped: the JSON encoder would make each such
+// byte U+FFFD, and two names one («Риск», conclusion 331, 331-1).
 func fit(s string) string {
 	if !utf8.ValidString(s) {
 		s = strconv.Quote(s)

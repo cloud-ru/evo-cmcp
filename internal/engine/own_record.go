@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -10,13 +11,23 @@ import (
 	"strconv"
 	"strings"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+// AdoptedRecord refuses the destroy of a record whose VM evo did not make
+// (D73, the record against the cloud): one an evo before 1.7 adopted by its
+// name — deploy_apply took any VM of the plan's name and recorded it — is
+// made long before its record (provision.MadeSince). The refusal comes
+// before the question and keeps the record; deleting the VM is the
+// person's own decision. A record or VM without a time is left to destroy
+// as before; so is a VM the cloud no longer has (already_deleted, D26) and
+// a key the cloud refuses (the call that needs it is refused for the key).
+// Any other failed read refuses: a delete after a check that did not run
+// would take the VM D73 guards.
 func (e *Engine) AdoptedRecord(ctx context.Context, rec state.DeploymentRecord) error {
 	_, _, _, _, err := e.checkedRecord(ctx, rec)
 	return err
@@ -249,9 +260,11 @@ func (e *Engine) boundDirectoryRecords(ctx context.Context, sf *state.File) erro
 		}
 		if project == "" {
 			if d.Status == "destroyed" {
-				for _, r := range d.OpenedRules {
-					legacyGroups = append(legacyGroups, r.SecurityGroupID)
+				groups := legacyRuleGroups(d.OpenedRules)
+				if len(groups) == 0 {
+					return unknownBoundDeployment()
 				}
+				legacyGroups = append(legacyGroups, groups...)
 			} else {
 				legacyVMs = append(legacyVMs, d.VMID)
 			}
@@ -289,6 +302,18 @@ func boundInventoryError(err error) error {
 		return unknownBoundDeployment()
 	}
 	return err
+}
+
+// Each legacy record needs its own project evidence. Check every known
+// group without inferring the missing group of a neighbouring receipt.
+func legacyRuleGroups(rules []state.SGRule) []string {
+	var groups []string
+	for _, r := range rules {
+		if r.SecurityGroupID != "" {
+			groups = append(groups, r.SecurityGroupID)
+		}
+	}
+	return groups
 }
 
 func (e *Engine) cleanupGroupsInProject(ctx context.Context, project string, ids []string) (bool, error) {
@@ -467,9 +492,11 @@ func (e *Engine) checkDestroyScope(ctx context.Context, sf *state.File, active *
 			return err
 		}
 		if RecordedCleanupProject(sf, rec) == "" {
-			for _, r := range rec.OpenedRules {
-				legacyGroups = append(legacyGroups, r.SecurityGroupID)
+			groups := legacyRuleGroups(rec.OpenedRules)
+			if len(groups) == 0 {
+				return unverifiedCleanupProject()
 			}
+			legacyGroups = append(legacyGroups, groups...)
 		}
 		if project != e.Config.ProjectID {
 			same, _ := rec.CreatedBy.MatchRuleOwner(e.Maker())

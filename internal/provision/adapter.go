@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -17,11 +18,11 @@ import (
 	"sync"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/secretsent"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 const (
@@ -70,6 +71,11 @@ func (a *CloudRuAdapter) SetToken(token string) {
 	a.token = token
 }
 
+// SetTokenSource makes every request ask src for the token, with the token
+// from SetToken as the fallback when src fails. A token taken once at the
+// start of a command expired during a deploy that waited ten minutes for
+// its VM (Fable on r3a); the provider keeps the token and renews it five
+// minutes before it expires, so asking it per request costs nothing.
 func (a *CloudRuAdapter) SetTokenSource(src func(context.Context) (string, error)) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -99,6 +105,10 @@ func (a *CloudRuAdapter) getTokenAndSecrets(ctx context.Context) (string, []stri
 // CreateVM creates a new virtual machine via POST /api/v1.1/vms.
 // The API expects a JSON array of VM specs and returns an array of created VMs.
 func (a *CloudRuAdapter) CreateVM(ctx context.Context, req CreateVMRequest) (*VM, error) {
+	// Metadata that carries a password or a value the caller gave: a
+	// refusal that echoes the request shows by its class only (secretsent).
+	// evo's public key, login and hostname alone leave the platform's
+	// words as they are («Риск» to #2419).
 	if req.SecretMetadata {
 		secretsent.Mark(ctx)
 	}
@@ -220,6 +230,8 @@ func (a *CloudRuAdapter) ListFlavors(ctx context.Context) ([]*Flavor, error) {
 	}
 	a.mu.RUnlock()
 
+	// Every page: the default page is 50, and a flavor named in .evo.yaml
+	// past it was "not found" (api-contract §4.7).
 	flavors, err := listAll[Flavor](a, ctx, "/api/v1/flavors", url.Values{}, true)
 	if err != nil {
 		return nil, err
@@ -740,6 +752,15 @@ func (a *CloudRuAdapter) firstBackoff() time.Duration {
 	return initialBackoff
 }
 
+// computeRetry is what the compute API repeats beyond httpretry's own: a
+// DELETE after a dropped connection (tracked via httpretry.WriteRetry so a
+// repeat answering 404 reports API_UNREACHABLE rather than NOT_FOUND) and a
+// read after a 500 (the API 500s under bursts of concurrent reads; a couple of
+// retries clear it).
+// Its Retry-After is not waited out: a 429 is retried after the backoff
+// (TestFault_HTTP_CreateVM429UsesBackoffNotRetryAfter). POST and PUT are
+// never repeated after a dropped connection: the server may have applied
+// them.
 var computeRetry = httpretry.Policy{DropMethods: []string{http.MethodDelete}, ReadStatuses: []int{http.StatusInternalServerError}, BackoffOnly: true}
 
 // doWithRetry sends one request through httpretry with computeRetry — the
@@ -925,6 +946,10 @@ func IsRejectedSeeMessageHint(hint string) bool {
 		hint == "Cloud.ru отклонил запрос; причина — в сообщении выше."
 }
 
+// notFoundCode is the code of a 404 on path: VM_NOT_FOUND for a VM
+// (/api/v1/vms, /api/v1.1/vms/{id}/…), NOT_FOUND for anything else — a
+// disk, a floating IP, a rule (QA-10: "delete disk: VM_NOT_FOUND"). Both
+// exit with 4.
 func notFoundCode(path string) string {
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]

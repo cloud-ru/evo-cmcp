@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -23,19 +24,24 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+// madeCall is a create the platform took whose operation goes on: the same
+// call again reads it instead of sending a second create (Астра #1963, the
+// full audit of 14.11, finding 01; release plan 1.9, the line of #1992).
+// It is kept beside the intents, not as one: the record of the call closes
+// when the call answers, as every record does. One file per call (madeKey).
 type madeCall struct {
 	Tool            string         `json:"tool"`
 	ArgsVersion     int            `json:"args_version,omitempty"`
@@ -61,8 +67,24 @@ type madeCall struct {
 	StartedAt       time.Time      `json:"started_at"`
 }
 
+// madeMaxAge bounds the normal waiting window of a create going on (D113).
+// Past madeMaxAge, repeatOfMade still checks the cloud before allowing a new
+// create: an operation that is still running (done=false) continues to return
+// status=waiting with repeat_of and keeps the file; an unconfirmed outcome
+// (read error, operation done/NOT_FOUND without a list confirming absence, or
+// a non-read next step) keeps the file and returns confirmation_required
+// (reason CONFIRMATION_REQUIRED, CLI exit 3) without sending a second POST;
+// only a confirmed failure or confirmed absence retires the file.
+// The longest wait evo takes for a create of its own is 30 minutes
+// (restoreHeldLimit): four times that. A bound of evo, not a statement of
+// the platform.
 const madeMaxAge = 2 * time.Hour
 
+// madeListGrace is how long a read that lists nothing for the id is taken
+// for a list that does not show the resource yet, not for a resource gone
+// («Риск», conclusion 268, 1): the list and its lag look the same. A bound
+// of evo, not a statement of the platform; past it, the empty read is an
+// answer.
 const madeListGrace = 10 * time.Minute
 
 // maxReceiptFileBytes bounds a single local receipt file read from made/,
@@ -221,7 +243,7 @@ func (r *Registry) legacyMadeKeys(tool string, args map[string]any, name, target
 		if waitArgs[k] || t.CLI.SecretFiles[k] {
 			continue
 		}
-		if sv, ok := v.(string); ok && isToolIDArg(t.Decl, k) && projectscope.IsUUID(normalizeDeleteSelector(tool, k, sv)) {
+		if sv, ok := v.(string); ok && isToolIDArg(t.Decl, k) && projectscope.IsUUID(t.Decl.normalizeDeleteSelector(k, sv)) {
 			uuidArgNames = append(uuidArgNames, k)
 		}
 	}
@@ -239,7 +261,7 @@ func (r *Registry) legacyMadeKeys(tool string, args map[string]any, name, target
 		for mask := 0; mask < limit; mask++ {
 			variantArgs := maps.Clone(cleanArgs)
 			for i, k := range uuidArgNames {
-				sv := normalizeDeleteSelector(tool, k, cleanArgs[k].(string))
+				sv := t.Decl.normalizeDeleteSelector(k, cleanArgs[k].(string))
 				if (mask & (1 << i)) != 0 {
 					variantArgs[k] = strings.ToUpper(sv)
 				} else {
@@ -436,6 +458,17 @@ func asyncCreateOperation(tool string) string {
 	return asyncCreateOpLookup(tool)
 }
 
+// madeEnded tells a read of the step of a create that says nothing goes
+// on: the resource is not found by the read (NOT_FOUND), it or its
+// operation is in a state of error, its operation is done with an error,
+// or — past madeListGrace — a complete read by id lists none of it, the read of
+// the operation (op) does not find it, or the operation is done and the
+// list before the step was read (listRead) and does not show it: made,
+// then gone. A list that did not answer or was incomplete tells
+// nothing of the resource: the file stays (D113).
+// An operation not found sooner is one the platform does not show yet, not a
+// resource gone: it goes on, as a list that lags.
+// A read that fails otherwise tells nothing.
 func madeEnded(read string, isErr bool, age time.Duration, op, listRead bool) bool {
 	if isErr {
 		return madeNotFound(read) && (!op || (listRead && age > madeListGrace))
@@ -546,6 +579,8 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 	if !rooted || rec.Key == nil || !r.admitRecordProject(rec.ProjectID) {
 		return false
 	}
+	// The consent of this call is not kept: a later call gives its own,
+	// or none (A19-1).
 	nextArgs = withoutConsent(nextArgs)
 	// A read next_tool returned for a machine caller (e.g. image_get, cert_get,
 	// ca_get, k8s_nodepool_get) may not belong to the closed madeStepReads list.
@@ -880,7 +915,7 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	listErrSlot := &networkListErrSlot{}
 	projectCtx := context.WithValue(pager.WithStrictEmpty(withCallProject(ctx, mc.ProjectID)), networkListErrKey{}, listErrSlot)
 	readStarted := clock.Now()
-	row, complete := everySendIsAChange[mc.Tool].observe(projectCtx, r, in)
+	row, complete := r.declOf(mc.Tool).changeRule().observe(projectCtx, r, in)
 	id := stringArg(row, "id")
 	if mc.DeleteOperation != "" || mc.DeleteStartedAt != 0 || len(mc.DeleteMAC) != 0 {
 		if receipt == nil {
@@ -998,6 +1033,13 @@ func ownerMadeKey(key, project, fingerprint string) string {
 	return madeKey(key, []byte(projectscope.Canonical(project)), fingerprint, "")
 }
 
+// madeStepReads tells that step, a read, is one the repeat of create runs
+// from a file of made/: a closed list per create — its declared list, its
+// declared read by id (created.read), or an operation of its group — and
+// none that holds a secret or does something besides (Sensitive,
+// SideEffects: k8s_kubeconfig mints a token). A file of the key of the
+// call still names any tool: another is named, not run, and its answer
+// does not stand for the repeat's (A19-42, #2470; «Риск», 393).
 func (r *Registry) madeStepReads(create string, step Tool) bool {
 	c, ok := createdOf(create)
 	if !ok || step.Decl.Sensitive || step.Decl.SideEffects != "" {
@@ -1010,6 +1052,13 @@ func (r *Registry) madeStepReads(create string, step Tool) bool {
 	return ok && step.Group == ct.Group && slices.ContainsFunc(step.Decl.IDArgs, func(a idArg) bool { return a.kind == kindOperation })
 }
 
+// madeByKey tells that the key cur wrote the file of made/ whose key is m:
+// a field both name — the account, else the Key ID — is the same. A file
+// whose key names nothing cur knows too — empty, or another account the
+// key of the call does not name — is not evo's own: what a cloned
+// directory of the state, or anyone who writes in it, may bring. Unlike
+// Maker.Other, «unknown» is not «the same» here: the file names a step to
+// run (A19-1, #2418).
 func madeByKey(m, cur *state.Maker) bool {
 	switch {
 	case m == nil || cur == nil:
@@ -1892,6 +1941,10 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		"Предыдущий вызов %s для %s принят платформой (см. repeat_of), его исход ещё неизвестен: второе создание не отправлено; ниже — его ход.",
 		name, quoteCloud(resource))
 	out := map[string]any{"message": said}
+	// The step runs only as a read: the call that repeats has not
+	// consented to anything, whatever the file holds. A step that changes
+	// the resource (disk_attach of disk_create with attach_to) is named,
+	// with no consent, for the caller to take (A19-1, #2418).
 	nextTool := mc.Next
 	step := withoutConsent(mc.NextArgs)
 	if strings.HasSuffix(nextTool, "_operation") {
@@ -1949,6 +2002,8 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	reads := found && t.Handler != nil && !writes && r.madeStepReads(name, t)
 	switch {
 	case writes:
+		// No consent is told here: the step asks for it with its own
+		// preview («Риск», conclusion 379).
 		out["message"] = said + " " + i18n.Tf("Its next step, %s, needs its own consent: it was not run.",
 			"Его следующему шагу, %s, нужно своё согласие: он не выполнен.", nextTool)
 	case found && !reads:
@@ -1969,6 +2024,8 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		}
 		readCtx := ctx
 		if !isOp {
+			// A list read used to decide whether an accepted create ended
+			// must enforce complete paginated envelopes (D113).
 			readCtx = provision.WithCompleteList(readCtx)
 		}
 		if name == "dns_zone_create" {
@@ -1987,6 +2044,11 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 				expiredUnknown = true
 			}
 		} else if !(isBackupList && readErr) && !(isList && readErr) && madeEnded(read, readErr, age, isOp, listConfirmedAbsent) {
+			// The read says the resource is not there, or its operation
+			// failed: nothing goes on, the file goes, and the call is planned
+			// as any other — a new create («Риск», conclusion 268, 1).
+			// listConfirmedAbsent: the complete, unambiguous list confirmed
+			// the resource is absent.
 			forget()
 			return "", false, false
 		} else {
@@ -2017,6 +2079,9 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 					expiredUnknown = true
 				}
 			case readErr && madeNotFound(read):
+				// An operation the platform does not show yet (madeEnded):
+				// its NOT_FOUND would read as the resource gone — the answer
+				// is waiting, the read the next step («Риск», conclusion 310).
 				out["note"] = i18n.T("The platform does not show the operation yet; read it again in a minute.",
 					"Платформа ещё не показывает операцию; прочитайте её снова через минуту.")
 				if expired {
@@ -2355,6 +2420,15 @@ func (r *Registry) resolveAcceptedMadeIntent(ctx context.Context, tool, resource
 	return r.answerMadeRepeat(ctx, tool, resource, args, eng, mc, forget)
 }
 
+// forgetDeletedMadeFor takes away the files of creates going on whose resource the
+// delete tool done.Tool, called with args, confirmed deleted: the repeat of such a
+// create would wait on what is no more (A19-8, #2428). A file names its
+// resource by the id the platform gave (madeCall.ID). «deleted» is the
+// platform's word that it took the delete: the file goes at once.
+// «already_deleted» is only a read that found nothing, which does not prove
+// that an ongoing create operation has finished even past madeListGrace: the
+// receipt stays and repeatOfMade checks the operation or read on the next
+// repeat so no second billable create is sent while creation is still running.
 func forgetDeletedMadeFor(root string, done intent.Intent, args map[string]any, answer string, owned func(string) bool, eng *engine.Engine) {
 	name := done.Tool
 	d := decls[name].Delete
@@ -2403,6 +2477,8 @@ func forgetDeletedMadeID(root string, done intent.Intent, id string, owned func(
 		}
 	}
 	for _, e := range entries {
+		// Only a name of the form madeKey makes: the directory is read, and
+		// what it lists is not a path to remove (FB180-1).
 		if !madeName.MatchString(e.Name()) {
 			continue
 		}

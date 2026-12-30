@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -15,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // VM represents a Cloud.ru virtual machine.
@@ -48,6 +49,12 @@ type VM struct {
 	AvailabilityZone *ZoneRef `json:"availability_zone,omitempty"`
 }
 
+// UnmarshalJSON also reads the documented nested fields of GET /api/v1/vms
+// (openapi-v3): flavor{id}, image{id} and the public address on the
+// interfaces — interfaces[].floating_ip.ip_address, or ip_address of a
+// direct_ip interface. The flat flavor_id/image_id/public_ip/floating_ip are
+// not in the spec and came back empty (BACKLOG [04], api-contract §4.4);
+// they are kept for answers that still carry them.
 func (v *VM) UnmarshalJSON(b []byte) error {
 	type plain VM
 	var r struct {
@@ -231,6 +238,10 @@ func (s *Subnet) NoDNS() bool {
 	return s != nil && s.DNSServers != nil && len(*s.DNSServers) == 0
 }
 
+// UnmarshalJSON reads the zone from the documented nested
+// availability_zone{id,name}: the flat availability_zone_id is not in the
+// spec and was always empty, so subnets were matched to zones by name only
+// (api-contract §4.3).
 func (s *Subnet) UnmarshalJSON(b []byte) error {
 	type plain Subnet
 	var r struct {
@@ -630,16 +641,21 @@ type AvailabilityZone struct {
 
 // Flavor represents a VM sizing tier.
 type Flavor struct {
-	ID       string       `json:"id"`
-	Name     string       `json:"name"`
-	VCPUs    int          `json:"cpu"`
-	RAMGB    int          `json:"ram"`
-	DiskGB   int          `json:"disk_gb,omitempty"`
-	FreeTier bool         `json:"free_tier"`
-	GPU      *int         `json:"gpu,omitempty"`
-	Share    string       `json:"oversubscription,omitempty"`
-	Type     *FlavorType  `json:"flavor_type,omitempty"`
-	Zones    []FlavorZone `json:"availability_zones,omitempty"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	VCPUs    int    `json:"cpu"`
+	RAMGB    int    `json:"ram"`
+	DiskGB   int    `json:"disk_gb,omitempty"`
+	FreeTier bool   `json:"free_tier"`
+	// GPU, Share and the rest are what FlavorSchema says beyond the size
+	// (release plan 1.5, С5; FB15-1, FB15-3): the guaranteed share of a
+	// vCPU as the API writes it ("1:10" — 10 % of a core), the GPUs, the
+	// type (spot), the zones. Empty when the answer does not carry them:
+	// evo claims nothing it was not told.
+	GPU   *int         `json:"gpu,omitempty"`
+	Share string       `json:"oversubscription,omitempty"`
+	Type  *FlavorType  `json:"flavor_type,omitempty"`
+	Zones []FlavorZone `json:"availability_zones,omitempty"`
 }
 
 // FlavorType is the part of FlavorTypeSchema evo reads.
@@ -649,10 +665,13 @@ type FlavorType struct {
 
 // FlavorZone is a zone of a flavor (AvailabilityZoneFlavorSchema).
 type FlavorZone struct {
-	ID        string `json:"availability_zone_id"`
-	Name      string `json:"availability_zone_name"`
-	Enabled   bool   `json:"enabled"`
-	Available *bool  `json:"available,omitempty"`
+	ID      string `json:"availability_zone_id"`
+	Name    string `json:"availability_zone_name"`
+	Enabled bool   `json:"enabled"`
+	// Available is the zone's «available» when the answer has it: the
+	// specification makes it required, the platform sends none (CMP-25,
+	// api-probe 28 and 29, 2 of 2). nil is not «unavailable».
+	Available *bool `json:"available,omitempty"`
 	// State is the zone's FlavorState: created, creating, deleting,
 	// error_creating, error_deleting (the specification); "" when not sent.
 	State string `json:"state,omitempty"`
@@ -661,6 +680,12 @@ type FlavorZone struct {
 // Spot reports whether the flavor's type makes interruptible VMs.
 func (f *Flavor) Spot() bool { return f.Type != nil && f.Type.IsSpot }
 
+// ZoneNames are the zones a VM of the flavor can be created in: enabled,
+// not marked unavailable (the platform sends no «available», CMP-25), and
+// created — a flavor still being created or deleted in a zone, or failed
+// there, is not one to promise (the values the platform sends are not
+// probed yet: the specification's FlavorState). Empty when it names zones
+// and none is, nil when the answer names no zones.
 func (f *Flavor) ZoneNames() []string {
 	if f.Zones == nil {
 		return nil
@@ -694,13 +719,15 @@ type Image struct {
 	ProjectID string `json:"project_id,omitempty"`
 	Public    bool   `json:"public,omitempty"`
 	// MinCPU is in vCPU, MinRAM and MinDisk in GB.
-	MinCPU      int              `json:"min_cpu,omitempty"`
-	MinRAM      int              `json:"min_ram,omitempty"`
-	MinDisk     int              `json:"min_disk,omitempty"`
-	CreatedTime string           `json:"created_time,omitempty"`
-	OS          string           `json:"os"`     // not in the spec; usually empty
-	Status      string           `json:"status"` // not in the spec; usually empty
-	AvailZones  []ImageAvailZone `json:"availability_zones,omitempty"`
+	MinCPU      int    `json:"min_cpu,omitempty"`
+	MinRAM      int    `json:"min_ram,omitempty"`
+	MinDisk     int    `json:"min_disk,omitempty"`
+	CreatedTime string `json:"created_time,omitempty"`
+	OS          string `json:"os"`     // not in the spec; usually empty
+	Status      string `json:"status"` // not in the spec; usually empty
+	// AvailZones is the documented build state per zone
+	// (availability_zones[].state, .enabled; api-contract §4.6).
+	AvailZones []ImageAvailZone `json:"availability_zones,omitempty"`
 	// NotInProject marks a shared image that the project's own view of the
 	// catalogue (GET /images?project_id=) leaves out: creating a VM from it
 	// fails with 422 wrong_image (seen live 16.10.2026). images.Catalog sets
@@ -778,13 +805,16 @@ func (i *Image) Usable() bool {
 	return true
 }
 
+// VMFailed reports whether a VM status is a failure: "error", or the
+// "error_<step>" the API gives when a step fails (ru.AZ-1 answered
+// "error_creating" after 19 min in creating, cloud-e2e 15.10.2026).
 func VMFailed(status string) bool {
 	s := strings.ToLower(status)
 	return s == "error" || strings.HasPrefix(s, "error_")
 }
 
 // KnownVMStates are the VM lifecycle states recognized from the compute API.
-var KnownVMStates = []string{"running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating"}
+var KnownVMStates = []string{"running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating", "rebuilding"}
 
 // SafeVMStatus filters a cloud VM state through the allowlist so untrusted
 // or secret-echoing cloud text cannot reach progress lines or answers.
@@ -823,6 +853,7 @@ type ImageDetail struct {
 	CreatedTime string `json:"created_time,omitempty"`
 	OS          string `json:"os"`
 	Status      string `json:"status"`
+	State       string `json:"state,omitempty"`
 	MinCPU      int    `json:"min_cpu"`
 	MinRAM      int    `json:"min_ram"`
 	MinDisk     int    `json:"min_disk"`
@@ -1407,6 +1438,13 @@ func (f FloatingIP) OnNATGateway() bool {
 	return f.OwnerRefs().NATGateway
 }
 
+// Available reports whether this floating IP can be attached to a new VM.
+// Mirrors the Python reference: state=="available", or no interface/vm bound
+// (some tenants omit the state field on the list endpoint). An address of a
+// SNAT gateway is in use whatever its state. Any other state is not free
+// either (FloatingIpState: in_use, creating, attaching, detaching, updating,
+// deleting, error*): an address stuck in error_deleting has no binding but
+// can be neither attached nor deleted (cloud-e2e 17.10.2026, register NET-7).
 func (f FloatingIP) Available() bool {
 	if f.OnNATGateway() || f.Bound() {
 		return false

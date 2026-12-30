@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package pricing prices a VM configuration for a preview.
@@ -29,8 +30,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // hoursPerMonth is the conventional cloud billing month (730h).
@@ -97,6 +98,9 @@ const SourceVCPUShare = "estimate: rate-card (vCPU by its share + RAM, price-cal
 // flavor itself.
 const SourceFlavorCard = "estimate: rate-card (flavor); not a billed price"
 
+// SourceRU is the Russian text of source for a person reading the CLI
+// (D6; Астра #1835): the JSON and MCP keep source as it is — code compares
+// it. ok is false for a source this package does not make.
 func SourceRU(source string) (ru string, ok bool) {
 	switch source {
 	case SourceAPI:
@@ -204,6 +208,14 @@ func defaultCard() card {
 	return card{
 		Currency:     "RUB",
 		FlavorHourly: map[string]float64{},
+		// The rates of each share of a core (the guaranteed share of a
+		// vCPU, FlavorSchema's oversubscription): the monthly compute the
+		// price-calculation API answers for the flavors of 1 vCPU and 1 or
+		// 2 GB of the share, read back to a vCPU and a GB an hour of a
+		// 730-hour month (probe P49, two runs of 04.11.2026; release plan
+		// 1.7, F10). Two flavors a share: the rates fit them, a size
+		// further away is an extrapolation. The public tariff names no
+		// rate by share.
 		ShareHourly: map[string]rates{
 			"1:1":  {VCPU: 0.9898, RAMGB: 0.2376},
 			"1:3":  {VCPU: 0.3801, RAMGB: 0.2534},
