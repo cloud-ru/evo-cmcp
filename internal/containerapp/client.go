@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package containerapp is a small client for the Cloud.ru Container Apps API
@@ -18,11 +19,11 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/secretsent"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 const defaultBaseURL = "https://containers.api.cloud.ru"
@@ -41,6 +42,9 @@ func New(token, projectID, baseURL string) *Client {
 	}
 	return &Client{http: httpretry.NewClient(60 * time.Second), base: baseURL, token: token, projectID: projectID}
 }
+
+// ProjectID is the project sent with every container request.
+func (c *Client) ProjectID() string { return c.projectID }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any) ([]byte, int, error) {
 	if query == nil {
@@ -154,6 +158,8 @@ type CreateContainerReq struct {
 	Template      Template       `json:"template"`
 }
 
+// carriesEnv reports whether req sends an env variable: its value, or its
+// name alone, may be a secret («Риск», conclusion 382).
 func (req CreateContainerReq) carriesEnv() bool {
 	for _, c := range req.Template.Containers {
 		if len(c.Env) > 0 {
@@ -365,6 +371,9 @@ func (c *Client) Delete(ctx context.Context, name string) (*Operation, error) {
 	return &op, nil
 }
 
+// StartStop starts or stops an app (action "start" or "stop"). The platform
+// answers an operation (AsyncOperation), which may not be done yet: the
+// answer is read, not dropped (Астра #1813).
 func (c *Client) StartStop(ctx context.Context, name, action string) (*Operation, error) {
 	data, st, err := c.do(ctx, http.MethodPost, "/v2/containers/"+url.PathEscape(name)+":"+action, nil, map[string]any{})
 	if err != nil {
@@ -419,6 +428,12 @@ func (c *Client) Logs(ctx context.Context, name string, system bool, tail int) (
 	} else {
 		p := "/v2/containers/" + url.PathEscape(name) + "/logs"
 		seen := map[string]bool{}
+		// StopOnRepeat: a log is a tail, not a list of resources, and the
+		// read ends on an empty page or one already seen by decision of
+		// #124 (CHANGELOG, ca_logs; register CAP-3: the order, the page
+		// size and the end of the logs are not described). A cut read is
+		// reported as truncated, nothing is deleted or counted from it.
+		// The other lists treat a repeated token as an error (R4-6).
 		more, err := pager.Upto(logsMaxPages, func(token string) (string, error) {
 			q := url.Values{"pageSize": {logsPageSize}}
 			if token != "" {

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -7,6 +8,11 @@ import (
 	"cmp"
 	"strings"
 )
+
+// The same command on the same cloud picks the same subnet, flavor and disk
+// type whatever order the cloud lists them in (owner's decision 23.10): a
+// pick ranks its candidates by what it wants, and candidates that tie go
+// by name, then by id — never "the first of the list".
 
 // CompareByNameID orders two candidates that tie on what a pick wants: by
 // name, then by id.

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -9,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
 // resolveConfig resolves the configuration for the selected profile and
@@ -28,10 +29,15 @@ func resolveConfig(p *output.Printer, flags map[string]any) (config.Config, erro
 // configOf resolves the configuration for the selected profile: the
 // profile, ./.evo.yaml, the environment and flags.
 func configOf(flags map[string]any) (config.Config, error) {
+	return resolveProfile(flags, false)
+}
+
+func resolveProfile(flags map[string]any, skipCredentials bool) (config.Config, error) {
 	cfg, _, err := config.ResolveWithSources(config.Options{
-		Profile:     flagProfile,
-		ProjectFile: projectConfigPath(),
-		Flags:       flags,
+		SkipCredentials: skipCredentials,
+		Profile:         flagProfile,
+		ProjectFile:     projectConfigPath(),
+		Flags:           flags,
 	})
 	return cfg, err
 }
@@ -56,6 +62,13 @@ func printWarnings(p *output.Printer, warnings []string) {
 	}
 }
 
+// providers hold the token providers for the life of the process: the
+// CLI, evo mcp over stdio and over HTTP all build their engines through
+// tokenProvider (buildEngine). auth keeps only weak references to the
+// providers it renews a refused token with (httpretry.OnTokenRenewed): a
+// provider no one holds here would be collected in the middle of a wait,
+// and the wait would end on the 401 the renewal is there to absorb
+// (TestTokenProvider_LivesForTheProcess).
 var (
 	providersMu sync.Mutex
 	providers   = map[string]*auth.IAMProvider{}

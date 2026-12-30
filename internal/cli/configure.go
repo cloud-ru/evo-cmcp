@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -20,22 +21,26 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // orgProjectsURL lists the projects visible to the service account.
 var orgProjectsURL = "https://organization.api.cloud.ru/v3/projects"
 
+// orgClient reads the project list: the client of the Organization API
+// (tools.OrgClient — one policy of 404 with the org tools, FB160-3), which
+// repeats the GET on a dropped connection: one network blip made 'evo
+// project list' fail at once (cloud-e2e readonly, 18.10.2026).
 var orgClient = tools.OrgClient(60 * time.Second)
 
 // Terminal access, replaceable in tests.
@@ -76,7 +81,7 @@ Files (mode 0600, directory 0700; CLOUDRU_CONFIG_DIR overrides the directory):
 Required access: the service account needs a project role that allows managing
 Compute and VPC resources; listing projects also needs read access to the
 organization (otherwise pass --project-id). Details:
-https://github.com/cloud-ru/evo-cmcp/blob/main/docs/auth.md`
+https://github.com/shatim-ops/evo-cli/blob/main/docs/auth.md`
 
 const configureHelpRU = `Сохранить ключ доступа сервисного аккаунта и проект по умолчанию в профиле.
 
@@ -100,7 +105,7 @@ const configureHelpRU = `Сохранить ключ доступа сервис
 Нужные права: сервисному аккаунту нужна роль в проекте, разрешающая управлять
 ресурсами Compute и VPC; для списка проектов — ещё и чтение организации
 (иначе передайте --project-id). Подробнее:
-https://github.com/cloud-ru/evo-cmcp/blob/main/docs/auth.md`
+https://github.com/shatim-ops/evo-cli/blob/main/docs/auth.md`
 
 func newConfigureCmd() *cobra.Command {
 	var opts configureOptions
@@ -224,6 +229,11 @@ func runConfigure(ctx context.Context, opts configureOptions, con *console, prin
 	if con.interactive {
 		fmt.Fprintf(con.out, i18n.T("Configuring profile %q in %s\n", "Настройка профиля %q в %s\n"), name, config.Dir())
 	}
+	// No terminal and no flag at all: nothing to change. With a stored key
+	// this used to re-save the profile unchanged and answer «Профиль
+	// сохранён» with exit 0 — in CI a forgotten --secret-stdin went
+	// unnoticed (QA r4 Q11). --project-id or --region alone still update
+	// just them with the stored key.
 	if !con.interactive && !opts.secretStdin && opts.keyID == "" && opts.projectID == "" && opts.region == "" {
 		return errNeedKey()
 	}
@@ -336,6 +346,9 @@ type orgProject struct {
 	Status string `json:"status"`
 }
 
+// listProjects calls the Organization API with an IAM token and reads
+// every page (#98): the answer carries next_page_token, the next request
+// sends page_token (api.op.v3.yaml).
 func listProjects(ctx context.Context, token string) ([]orgProject, error) {
 	var all []orgProject
 	// An empty page ends the list of the Organization API (IAM-10).
@@ -605,6 +618,14 @@ func configureRegion(ctx context.Context, flag, current string, eng *engine.Engi
 	return current, nil
 }
 
+// askZone asks for the zone of new VMs among the zones evo init offers
+// (engine.ZoneChoices: open for new resources, a zone with a subnet of the
+// project first, ru.AZ-2 among them). Enter takes the current zone, else
+// the first offered: the placement is shown and confirmed, never picked
+// silently (owner's decision, dogfood 1.2.0: a profile without a zone made
+// the help's 'evo vm create' fail). A zone list that cannot be read (the
+// network, the key's role) skips the step with one line on how to set the
+// zone later: the key and the project are saved all the same.
 func askZone(ctx context.Context, eng *engine.Engine, current string, con *console) (string, error) {
 	zones, err := configureZones(ctx, eng)
 	if ctx.Err() != nil {
@@ -740,6 +761,9 @@ func yesNo(b bool) string {
 	return i18n.T("no", "нет")
 }
 
+// keyCheckError adds "checking the access key" to an IAM error. A CLIError
+// keeps its code and hint, and the code stays out of the text: the message
+// read "проверка ключа доступа: AUTH_FAILED: …" (release audit, R-15).
 func keyCheckError(err error) error {
 	return clerrors.Prefix(i18n.T("checking the access key: ", "проверка ключа доступа: "), err)
 }

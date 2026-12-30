@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -7,10 +8,15 @@ import (
 	"slices"
 	"strings"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// Closed reports a zone the API lists with enabled=false: it takes no new
+// resources. cloud-e2e 17.10.2026, ru.AZ-1 with enabled=false: the boot
+// floating IP was created, the VM create answered 422 wrong_az ("Availability
+// zone with this id is not found") and the released IP stuck in
+// error_deleting. A zone without the field is taken as open.
 func (z *AvailabilityZone) Closed() bool {
 	return z != nil && z.Enabled != nil && !*z.Enabled
 }
@@ -31,6 +37,8 @@ func ClosedZoneError(zones []*AvailabilityZone, zoneID string) error {
 	if !zone.Closed() {
 		return nil
 	}
+	// --region and the MCP region take the zone ID, so the hint points to
+	// evo list-zones for it (review Grok on #83).
 	hint := i18n.T("Pick another zone with 'evo init', or pass its ID from 'evo list-zones' as --region.",
 		"Выберите другую зону: 'evo init' или --region с её ID из 'evo list-zones'.")
 	if len(open) > 0 {
@@ -90,6 +98,15 @@ func ResolveZone(zones []*AvailabilityZone, ref string) (*AvailabilityZone, erro
 		i18n.Tf("availability zone %q not found", "зона доступности %q не найдена", ref), hint)
 }
 
+// FlavorOutOfZone refuses a VM of flavor f in the zone zoneID or zoneName
+// (D67; agent run C2 on rc.2, Ц-12): the catalogue names the zones a VM of
+// the flavor can be created in (ZoneNames), and the zone — by its UUID, or
+// by its name in any case, as ResolveZone — is none of them. USAGE, as
+// D54's second SNAT gateway: the flavor and the zone are both there, the
+// call pairs them wrong, and the way out is an argument. A flavor that
+// names no zones, or no zone it is available in, and no zone are no
+// decision (D54): nil. Sold out in a zone (state) is not known before the
+// probe of 1.7.
 func FlavorOutOfZone(f *Flavor, zoneID, zoneName string) error {
 	names := f.ZoneNames()
 	if len(names) == 0 || (zoneID == "" && zoneName == "") || AvailableIn(f, zoneID, zoneName) {
@@ -106,6 +123,10 @@ func FlavorOutOfZone(f *Flavor, zoneID, zoneName string) error {
 			"Выберите flavor зоны %s (list_flavors zone=%s, 'evo vm flavors --zone %s') или одну из зон flavor.", where, where, where))
 }
 
+// AvailableIn reports whether the catalogue says a VM of f can be created
+// in the zone: by its id, or its name in any case. A flavor that names no
+// zones is not (FlavorOutOfZone lets it through as no decision, D54;
+// list_flavors zone= does not, FB160-23).
 func AvailableIn(f *Flavor, zoneID, zoneName string) bool {
 	names := f.ZoneNames()
 	for _, z := range f.Zones {
@@ -118,6 +139,11 @@ func AvailableIn(f *Flavor, zoneID, zoneName string) bool {
 	return false
 }
 
+// FlavorsInZone are the flavors evo picks from by itself (auto) for a VM
+// in the zone: those FlavorOutOfZone lets through — the zone's, and those
+// that name no zones (D54). A flavor the user did not choose is not refused
+// for evo's choice (D67); none left is the whole list, and FlavorOutOfZone
+// refuses the pick.
 func FlavorsInZone(flavors []*Flavor, zoneID, zoneName string) []*Flavor {
 	var out []*Flavor
 	for _, f := range flavors {

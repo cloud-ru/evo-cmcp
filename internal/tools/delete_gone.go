@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,18 +11,38 @@ import (
 	"net/http"
 	"strings"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
+
+// A repeated delete leads to the same result as the first one (owner's
+// decision 22.10, D26): a resource the cloud does not have is answered as
+// deleted — exit 0, status already_deleted, existed false — in the preview
+// as after consent, with no question asked. Three things stay errors: an
+// id of the wrong form (USAGE, before the cloud), a parent that is not
+// there (NOT_FOUND: the call names the wrong place rather than repeats
+// itself), and any delete of what is not there on a registry bound to its
+// projects (--allow-project): NOT_FOUND, as the bound check answers a
+// resource of another project (H9 option b: the two read alike).
 
 // deleteTarget is what a delete tool deletes: the argument naming it, the
 // argument naming the resource it lives in, and its kind for the answer.
 type deleteTarget struct {
-	arg            string // names the resource
-	parent         string // names the resource it lives in; "" for none
-	what, whRU     string
-	statePrefix    string
+	arg        string // names the resource
+	parent     string // names the resource it lives in; "" for none
+	what, whRU string
+	// statePrefix is what the service writes before the name of a status
+	// ("OBJECT_STATUS_" of Managed Kubernetes): deletePlan reads the status
+	// without it, so the states of every delete (D61, D26) are its too.
+	// How a service writes a status says nothing of what it refuses: that
+	// is creatingUnseen.
+	statePrefix string
+	// creatingUnseen is why a resource still being created is not refused
+	// before the question (D61): no run has shown the service refuse that
+	// delete, so the preview says the outcome is unknown instead of a
+	// claim about the platform (the owner's decision 12.11). It names the
+	// probe that will tell; "" is the rule of D61.
 	creatingUnseen string
 	// failedUnseen is why a resource in a failed state gets no warning of
 	// a refusal and no way out of one (engine.DeleteWayOut): no run has
@@ -30,7 +51,13 @@ type deleteTarget struct {
 	failedUnseen string
 }
 
-const unseenBeforeProbe = "no run has shown the refusal"
+// unseenBeforeProbe is the reason of creatingUnseen and failedUnseen of
+// the deletes whose service writes a status with a prefix: the rules of
+// D61 never applied to them, and D103 turns on only what the platform
+// itself says — being deleted, deleted. What it
+// refuses is for two runs of a probe to show (release plan 1.9, «Правило
+// D61 действует у k8s_delete, lb_delete, tg_delete»).
+const unseenBeforeProbe = "no run has shown the refusal: after two runs of probe Г-12 (release plan 1.9)"
 
 // isGone reports whether err says the resource is not there: its reason,
 // as the error answer gives it, is NOT_FOUND or VM_NOT_FOUND.

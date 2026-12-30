@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,16 +11,24 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 )
 
+// The groups and the diagnosis of vm_get (docs/internal/briefs/
+// vm-diagnose.md; «Риск», conclusion 209). The card of a VM does not name
+// the security groups or the subnet of its interfaces: the list of the
+// project's interfaces does (GET /api/v1/interfaces, narrowed to the VM).
+
+// vmRulesShown is the most rules of one group a diagnosis names; the rest
+// is counted (rules_total) and sent to list_security_groups (У6).
 const vmRulesShown = 50
 
+// Results of a check and of a diagnosis (У2, У3).
 const (
 	checkOK          = "ok"
 	checkProblem     = "problem"
@@ -27,10 +36,14 @@ const (
 	resultIncomplete = "incomplete"
 )
 
+// stateVerdicts are the states of the specification of Compute, each with
+// what it says of the thing it is the state of: ok — it works; problem —
+// it does not work now (the fact is the state). A state not here is
+// unknown to evo (У3): named as it is, never ok or problem.
 var stateVerdicts = map[string]map[string]string{
 	"vm": {"running": checkOK, "stopped": checkProblem, "error": checkProblem, "error_creating": checkProblem,
 		"error_deleting": checkProblem, "creating": checkProblem, "starting": checkProblem, "stopping": checkProblem,
-		"rebooting": checkProblem, "deleting": checkProblem, "updating": checkProblem},
+		"rebooting": checkProblem, "rebuilding": checkProblem, "deleting": checkProblem, "updating": checkProblem},
 	"interface": {"created": checkOK, "error": checkProblem, "error_creating": checkProblem, "error_deleting": checkProblem,
 		"creating": checkProblem, "deleting": checkProblem, "updating": checkProblem},
 	"subnet": {"created": checkOK, "error": checkProblem, "error_creating": checkProblem, "error_deleting": checkProblem,
@@ -254,6 +267,9 @@ func vmDiagnosis(ctx context.Context, eng *engine.Engine, det *provision.VMDetai
 		groups = append(groups, row)
 	}
 
+	// Exposure: facts, no judgement and no next step (У4). When the interface
+	// list or rules could not be read, mark exposure as not_checked/incomplete
+	// so callers distinguish unknown exposure from confirmed zero open ports.
 	exposure, missing, includeGroups := vmExposure(internet, port22, missing, listed)
 
 	result := checkOK

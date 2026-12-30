@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -7,26 +8,33 @@ import (
 	"context"
 	stderrors "errors"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/dbaas"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/dbaas"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
+// The bounds of an answer of history (the ТЗ of the journal, §0, 6): the
+// lines of the last historyDays days, and of them the last historyMax.
 const (
 	historyDays = 30
 	historyMax  = 500
 )
 
+// historyLine is a line of the journal as history answers it: no folder
+// of state — a local path with the user's name, not given over MCP (У6)
+// and so not in the JSON of the CLI either; check names the read that
+// tells an outcome not known.
 type historyLine struct {
 	Time        string `json:"time"`
 	Tool        string `json:"tool"`
@@ -49,6 +57,16 @@ type historyLine struct {
 	CheckResult string `json:"check_result,omitempty"`
 }
 
+// handleHistory reads the journal of changes of the folder of state (D43):
+// the lines of the window — since, or the last historyDays days, at most
+// historyMax — and what is live: a resource made and not removed, and a
+// call whose outcome is not known, with the read that tells it. The
+// records of intents with no line (a process killed before it wrote one)
+// are live too. A line the reader does not take is counted, not answered.
+// On a server bound to projects (--allow-project) a line of another
+// project is not answered, and a line with no project — a call on a
+// resource by id, whose project the call did not know (R-82) — neither:
+// the number of their calls is.
 func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (string, bool) {
 	// The journal is read where the records of intents are written: the
 	// declared directory of state (one point of decision).
@@ -63,6 +81,8 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		if since, err = time.Parse(time.RFC3339, v); err != nil {
 			if since, err = time.Parse(time.DateOnly, v); err != nil {
 				return failed(ctx, clierrors.New(clierrors.CodeUsage,
+					// The value is not repeated: it may be anything typed,
+					// a secret included (#2353).
 					i18n.T("since is not a time: give a date (2026-11-01) or a time (2026-11-01T10:00:00Z)",
 						"since — не время: укажите дату (2026-11-01) или время (2026-11-01T10:00:00Z)"), ""), nil), true
 			}
@@ -146,6 +166,9 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	} else {
 		live = history.Live(j.Lines)
 	}
+	// An external receipt without its declaration only has the module
+	// name, so its kind alone cannot distinguish it from a built-in.
+	unmounted := map[receipt]bool{}
 	for _, in := range pending {
 		if s.projectBound {
 			if in.OpenedHere() {
@@ -154,8 +177,17 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 			in.ProjectID = projectscope.Canonical(in.ProjectID)
 		}
 		if !written[keyOf(in.ID, in.ProjectID)] && shown(in.ProjectID) {
+			kind := resourceKind(in.Tool)
+			if in.External {
+				kind = in.Module
+				if d := s.declOf(in.Tool); d.Op != nil {
+					kind = d.Group + "/" + d.Op.ObjectKind
+				} else {
+					unmounted[keyOf(in.ID, in.ProjectID)] = true
+				}
+			}
 			live = append(live, history.Line{Time: in.StartedAt.UTC().Format(time.RFC3339), Tool: in.Tool, Surface: in.Surface, Key: in.Key,
-				ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target, Kind: resourceKind(in.Tool), Outcome: history.Unknown, IntentID: in.ID})
+				ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target, Kind: kind, Outcome: history.Unknown, IntentID: in.ID})
 			if s.projectBound {
 				written[keyOf(in.ID, in.ProjectID)] = true
 			}
@@ -205,6 +237,9 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	for i, l := range live {
 		if shown(l.ProjectID) && results[i] != checkGone {
 			hl := s.historyLineOf(l)
+			if unmounted[keyOf(l.IntentID, l.ProjectID)] {
+				hl.Check = ""
+			}
 			hl.CheckResult = results[i]
 			liveLines = append(liveLines, hl)
 		}
@@ -282,31 +317,73 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	return toJSON(ans), false
 }
 
-// historyCheck takes a line whose tool is of the registry (or evo login)
-// and whose reason is a code of evo: the rest of a line is checked by its
-// form (history.ReadAll).
+// External object kinds and operation suffixes use the manifest's field syntax.
+var historyIdent = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$`)
+
+func validOfflineExternalTool(group, tool string) bool {
+	op, ok := strings.CutPrefix(tool, group+"_")
+	return externalGroup.MatchString(group) && !reservedExternalGroups()[group] &&
+		ok && len(tool) <= 64 && op != "help" && historyIdent.MatchString(op)
+}
+
+// historyCheck also runs without a module catalog. Keep external lines in
+// their own namespace so they cannot settle a built-in resource.
 func (s *Registry) historyCheck(l history.Line) bool {
-	if _, ok := s.Lookup(l.Tool); !ok && l.Tool != "login" {
+	if l.Reason != "" && !clierrors.IsCode(l.Reason) && l.Reason != clierrors.ReasonInterrupted && l.Reason != clierrors.ReasonGeneral {
 		return false
 	}
-	return l.Reason == "" || clierrors.IsCode(l.Reason) || l.Reason == clierrors.ReasonInterrupted || l.Reason == clierrors.ReasonGeneral
+	t, known := s.Lookup(l.Tool)
+	if l.Tool == "login" || (known && !t.Decl.External) {
+		return !strings.Contains(l.Kind, "/")
+	}
+	if known {
+		return t.Decl.Op != nil && l.Kind == t.Decl.Group+"/"+t.Decl.Op.ObjectKind
+	}
+
+	group, kind, hasSlash := strings.Cut(l.Kind, "/")
+	if !hasSlash || !validOfflineExternalTool(group, l.Tool) || len(kind) > 64 || !historyIdent.MatchString(kind) {
+		return false
+	}
+	// A mounted group must declare the operation, even when a toolset
+	// filter hides it from the current client.
+	for i := range s.tools {
+		if s.tools[i].Group == group {
+			return false
+		}
+	}
+	return true
 }
 
 // historyLineOf is l as history answers it, with the read that tells an
 // outcome not known.
 func (s *Registry) historyLineOf(l history.Line) historyLine {
-	out := historyLine{Time: l.Time, Tool: l.Tool, Surface: l.Surface, ProjectID: l.ProjectID, Zone: l.Zone, Name: displayIntentName(l.Tool, l.Name),
+	out := historyLine{Time: l.Time, Tool: l.Tool, Surface: l.Surface, ProjectID: l.ProjectID, Zone: l.Zone, Name: s.displayIntentName(l.Tool, l.Name),
 		Target: l.Target, Kind: l.Kind, Parent: l.Parent, ResourceID: l.ResourceID, Outcome: l.Outcome, Reason: l.Reason, OperationID: l.OperationID,
 		IntentID: l.IntentID, JobID: l.JobID}
 	if l.Outcome == history.Unknown && l.Tool != "login" {
-		out.Check = s.listToolOf(l.Tool)
+		// Preserve legacy built-in read hints. For an external operation
+		// only the mounted declaration can name a safe read.
+		if !strings.Contains(l.Kind, "/") || s.declOf(l.Tool).Op != nil {
+			out.Check = s.listToolOf(l.Tool)
+		}
 	}
 	return out
 }
 
+// historyCheckMax is the most reads one history with check sends: a
+// journal of many live lines is checked over several calls, not in one
+// burst of reads. Only a line that passed every local condition spends it,
+// the oldest first («Риск», conclusion 315).
 const historyCheckMax = 50
 
+// What history with check found of a live line (check_result). check only
+// says: history is a read and writes nothing, the journal included
+// («Риск», conclusion 315, У4).
 const (
+	// checkNotSeen: the read by id, with the key that sent the call,
+	// answers «not found» — the resource was removed, or this key no
+	// longer sees it; which, the platform does not tell (У3). The line is
+	// in would_close.
 	checkNotSeen = "not_seen"
 	// checkThere: the read by id finds the resource.
 	checkThere = "there"
@@ -314,16 +391,27 @@ const (
 	// checkReadFailed: the read answered neither «there» nor «not found»
 	// (403, 401, 429, 5xx, a cut): not checked.
 	checkReadFailed = "read_failed"
-	checkOtherKey   = "other_key"
+	// checkOtherKey: the call was sent with another key, which may see
+	// what this one does not (R-82).
+	checkOtherKey = "other_key"
 	// checkNoKey: the line or this run names no key.
 	checkNoKey = "no_key"
 	// checkNoRead: the kind has no read by id.
-	checkNoRead    = "no_read_by_id"
-	checkNotByID   = "not_by_id"
+	checkNoRead = "no_read_by_id"
+	// checkNotByID: the line has no id from the cloud — an outcome not
+	// known, whose id may be the name of the call's argument (У2 of 311).
+	checkNotByID = "not_by_id"
+	// checkNoProject: the line names no project — a call by id (R-82).
 	checkNoProject = "no_project"
-	checkInParent  = "in_parent"
-	checkTooNew    = "too_new"
-	checkLater     = "later_line"
+	// checkInParent: the resource lives in a parent, which a read by its
+	// id does not take (У5).
+	checkInParent = "in_parent"
+	// checkTooNew: the line is younger than madeListGrace: a read may not
+	// show a resource just made yet (У1).
+	checkTooNew = "too_new"
+	// checkLater: a later live line names the same resource; that one is
+	// read (У2).
+	checkLater = "later_line"
 	// checkOverBudget: not read in this call (historyCheckMax).
 	checkOverBudget = "over_budget"
 )
@@ -337,6 +425,12 @@ type historyChecked struct {
 	NotChecked map[string]int `json:"not_checked,omitempty"`
 }
 
+// checkLive reads by id each live line of the indexes visible (oldest
+// first) that names a resource of a project by its id from the cloud
+// (created, found), with the rule of doctor (readByID) and the key cur of
+// this run, and tells what it found (the ТЗ of the journal, У7; «Риск»,
+// conclusion 315). It writes nothing: a line the read does not see is
+// would_close. The cloud is only read.
 func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible []int, defaultEngine *engine.Engine) (*historyChecked, map[int]string) {
 	type redisScope struct{ project, account, key string }
 	redisLists := map[redisScope]*redisHistoryRead{}

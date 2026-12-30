@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -17,15 +18,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // networkVisibilityWindow is the conservative minimum wait after an
@@ -34,7 +35,7 @@ import (
 const networkVisibilityWindow = 60 * time.Second
 
 func networkCreate(tool string) bool {
-	return tool == "dns_record_create" || tool == "vpc_route_create" || tool == "snat_create"
+	return decls[tool].NetworkCreate
 }
 
 func observedDNSRecord(ctx context.Context, r *Registry, in intent.Intent) (map[string]any, bool) {
@@ -246,6 +247,9 @@ type legacyVisibilityObservation struct {
 	ObservedAt time.Time `json:"observed_at"`
 }
 
+// openVisibilityDir opens <state>/intents/visibility confined to the state
+// directory and rejects symlinks or reparse points on the data, intents, or
+// visibility directory components (R-67).
 func openVisibilityDir(intentsDir string) (*os.Root, error) {
 	intentsRoot, err := intent.OpenIntentsRoot(intentsDir)
 	if err != nil {
@@ -317,6 +321,9 @@ func writeFileAtomicInRootSync(dir *os.Root, dirPath, name string, data []byte, 
 	return nil
 }
 
+// openExistingVisibilityDir opens an existing <state>/intents/visibility
+// directory confined to the state directory without creating or modifying any
+// directory or file, rejecting symlinks or non-directory components (R-67).
 func openExistingVisibilityDir(intentsDir string) (*os.Root, error) {
 	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
 	if err != nil {

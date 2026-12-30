@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -16,12 +17,12 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // InitOptions holds parameters for the init command.
@@ -30,7 +31,9 @@ type InitOptions struct {
 	NonInteractive bool   // pick the first zone and the preferred image without asking
 	// Image is the boot image the person named (a name, a display name or
 	// a UUID); "" — chosen from the Ubuntu and Debian images.
-	Image  string
+	Image string
+	// DryRun: show the file with the zone and the image chosen, and stop
+	// before the write (audit Fable 1.8, FB180-6).
 	DryRun bool
 }
 
@@ -41,6 +44,8 @@ type InitOptions struct {
 // (one with a subnet of the project, the default zone first) and the newest plain
 // Ubuntu (else Debian) image and prints what it chose.
 func (e *Engine) Init(ctx context.Context, opts InitOptions) error {
+	// Lstat: a link in place of the file — dangling too — is a file that
+	// is there, not a way to write its target (R-67).
 	if _, err := os.Lstat(opts.Path); err == nil {
 		if e.Printer.IsJSON() {
 			return e.Printer.JSON(map[string]any{"status": "exists", "path": opts.Path})
@@ -51,11 +56,13 @@ func (e *Engine) Init(ctx context.Context, opts InitOptions) error {
 	// deploy reads this compose file; without it the first deploy fails
 	// after the setup is done, so say it now. A warning: the file may come
 	// later.
-	if f := e.Config.ComposeFile; f != "" {
-		if _, err := os.Stat(f); os.IsNotExist(err) {
-			e.Printer.Warning(i18n.Tf("%s not found: 'evo deploy' needs it (another file: compose_file in %s or 'evo deploy -f')",
-				"%s не найден: он нужен 'evo deploy' (другой файл — compose_file в %s или 'evo deploy -f')", f, opts.Path))
-		}
+	composeFile, err := e.Config.ResolveComposeFile()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(composeFile); os.IsNotExist(err) {
+		e.Printer.Warning(i18n.Tf("%s not found: 'evo deploy' needs it (another file: compose_file in %s or 'evo deploy -f')",
+			"%s не найден: он нужен 'evo deploy' (другой файл — compose_file в %s или 'evo deploy -f')", PreviewText(composeFile), opts.Path))
 	}
 
 	tok, err := e.Auth.Token(ctx)
@@ -132,7 +139,7 @@ func (e *Engine) Init(ctx context.Context, opts InitOptions) error {
 	// the VM is the same with the line as without it; written, it is in
 	// sight (agent run C2, Ц-6).
 	content := fmt.Sprintf(i18n.T(initTemplateEN, initTemplateRU), yamlScalar(initProjectName(opts.Path)),
-		yamlComment(zone.ID), yamlComment(zone.Name), imageLine, projectLine)
+		yamlComment(zone.ID), yamlComment(zone.Name), imageLine, yamlPath(composeFile), projectLine)
 
 	if opts.DryRun {
 		project := i18n.T("not set", "не задан")
@@ -186,6 +193,12 @@ const (
 	ZoneDBaaS
 )
 
+// declaredZones are the zones a use takes first in place of the zone
+// list's default, declared beside the rule so the default zone has one
+// place (release plan 1.9, «Зона по умолчанию у Kafka и Redis…»; «Риск»,
+// conclusion 254). The DBaaS creates keep ru.AZ-2, the zone they took
+// before the rule had one place: where a paid cluster goes by default is
+// the owner's to change (#2008).
 var declaredZones = map[ZoneUse]string{ZoneDBaaS: "ru.AZ-2"}
 
 // DefaultZoneFirst orders zones for a new resource of use, the default
@@ -303,11 +316,9 @@ func (e *Engine) initZones(ctx context.Context, zones []*provision.AvailabilityZ
 	return zones
 }
 
-// initTemplateEN and initTemplateRU are the generated project file; the
-// arguments are the zone ID and name, the image line and the project_id
-// line.
+// initTemplateEN and initTemplateRU are the generated project file.
 const initTemplateRU = `# Настройки evo
-# Подробнее: https://github.com/cloud-ru/evo-cmcp
+# Подробнее: https://github.com/shatim-ops/evo-cli
 
 # Имя проекта: ВМ, которую создаёт deploy, называется evo-<project_name>
 project_name: %s
@@ -326,7 +337,7 @@ flavor: auto
 disk_size: 10
 
 # Compose-файл для развёртывания
-compose_file: docker-compose.yml
+compose_file: %s
 
 # Сколько секунд deploy ждёт, пока новая ВМ станет активной
 timeout: 600
@@ -340,7 +351,7 @@ timeout: 600
 `
 
 const initTemplateEN = `# evo configuration
-# See: https://github.com/cloud-ru/evo-cmcp
+# See: https://github.com/shatim-ops/evo-cli
 
 # Project name: the VM deploy creates is named evo-<project_name>
 project_name: %s
@@ -359,7 +370,7 @@ flavor: auto
 disk_size: 10
 
 # Docker Compose file to deploy
-compose_file: docker-compose.yml
+compose_file: %s
 
 # Seconds deploy waits for a new VM to become active
 timeout: 600
@@ -444,9 +455,6 @@ func deployableImages(images []*provision.Image) []*provision.Image {
 	return res
 }
 
-// yamlComment keeps a value from the cloud on its own line of the generated
-// config: a zone or image name with a newline would otherwise add keys
-// (compose_file, flavor, ...) to the user's project file.
 // initProjectName is the project_name init writes: the name of the
 // directory the configuration is in, as deploy takes it without one.
 func initProjectName(path string) string {
@@ -468,6 +476,20 @@ func yamlScalar(s string) string {
 	return strings.TrimSuffix(string(b), "\n")
 }
 
+// A file path must round-trip exactly. Escape control characters instead
+// of replacing them with spaces as we do for display names.
+func yamlPath(path string) string {
+	for _, r := range path {
+		if !strconv.IsPrint(r) {
+			return strconv.Quote(path)
+		}
+	}
+	return yamlScalar(path)
+}
+
+// yamlComment keeps a value from the cloud on its own line of the generated
+// config: a zone or image name with a newline would otherwise add keys
+// (compose_file, flavor, ...) to the user's project file.
 func yamlComment(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {

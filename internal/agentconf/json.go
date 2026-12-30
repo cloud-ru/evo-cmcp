@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package agentconf
@@ -11,7 +12,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // jsonIndent is the indentation of a JSON file evo creates, and of one whose

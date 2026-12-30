@@ -65,7 +65,7 @@ evo version
 
 | Переменная | Что задаёт | По умолчанию |
 |---|---|---|
-| `CLOUDRU_VM_VERSION` | тег релиза, например `v1.9.0` | последний стабильный; pre-release (`-rc.N`) надо назвать явно |
+| `CLOUDRU_VM_VERSION` | тег релиза, например `v1.4.0` | последний стабильный; pre-release (`-rc.N`) надо назвать явно |
 | `INSTALL_DIR` | каталог для бинаря | `~/.local/bin`, под root `/usr/local/bin` |
 | `CLOUDRU_VM_BASE_URL` | откуда качать вместо GitHub (зеркало); ожидается `<base>/<тег>/<файл>` | GitHub Releases |
 | `EVO_ZSHRC` | `0` — не дописывать блок автодополнения в `~/.zshrc`, а напечатать его строки (шаг 5) | блок дописывается, если оболочка — zsh и в `$fpath` нет каталога в домашнем |
@@ -73,7 +73,7 @@ evo version
 ```sh
 # конкретная версия, в свой каталог
 curl -fsSL https://raw.githubusercontent.com/cloud-ru/evo-cmcp/main/install.sh \
-  | CLOUDRU_VM_VERSION=v1.9.0 INSTALL_DIR="$HOME/bin" sh
+  | CLOUDRU_VM_VERSION=v1.4.0 INSTALL_DIR="$HOME/bin" sh
 ```
 
 Без `CLOUDRU_VM_VERSION` скрипт ставит последний стабильный релиз; кандидаты
@@ -170,7 +170,7 @@ v2.0, см. [rename.md](rename.md)). Нужен он,
 Rekor. Ключей у проекта нет — проверяется *кто* подписал (identity workflow).
 
 ```sh
-V=v1.9.0
+V=v1.11.0
 cosign verify-blob --bundle checksums.txt.sigstore.json \
   --certificate-identity "https://github.com/shatim-ops/evo-cli/.github/workflows/release.yml@refs/tags/$V" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -184,7 +184,7 @@ v3 или v2.4+; у cosign v2 добавьте `--new-bundle-format`, иначе
 варианта сам.
 
 `v1.0.0-rc.1` и `v1.0.0-rc.2` подписаны до переименования репозитория: для
-них в identity — `cloud-ru/evo-cmcp` вместо `cloud-ru/evo-cmcp`
+них в identity — `shatim-ops/cloudru-vm-cli` вместо `shatim-ops/evo-cli`
 (`install.sh` это учитывает).
 
 `Verified OK` от cosign и `OK` у вашего архива — бинарь собран из этого
@@ -284,7 +284,7 @@ evo, — `evo doctor` (отсутствие — предупреждение, н
 ## Сборка из исходников
 
 ```sh
-git clone https://github.com/cloud-ru/evo-cmcp && cd evo-cmcp
+git clone https://github.com/cloud-ru/evo-cmcp && cd evo-cli
 go build -o bin/evo ./cmd/evo
 ```
 

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package mcp
@@ -10,7 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/secretsent"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 // redacted replaces a credential in a tool result over HTTP (httpWording);
@@ -54,6 +55,12 @@ func (m *masking) pairSecret(name string, value any) bool {
 	return secretsent.PairSecret(m.tool, name, value)
 }
 
+// minEchoLen is the length, in characters, from which echoes looks for a
+// masked value elsewhere in the result. A shorter value is a common word
+// ("ok", "true", "debug", "admin") that unrelated fields hold too; it is
+// still masked under its own key. Eight is the shortest password the usual
+// policies accept (NIST SP 800-63B for a password a person chooses), and a
+// generated password, a key or a token is longer (Fable audit, REL12-10).
 const minEchoLen = 8
 
 // redactSecrets masks the credentials anywhere in a JSON result of tool: a

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -6,8 +7,13 @@ package engine
 import (
 	"math"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
+
+// What a preview knows of the price of each resource it creates (release
+// plan 1.7, C; the owner's decision 31.10): an agent reads a price as the
+// money the call spends, so «0» is said only where the tariff says so, and
+// «unknown» says the resource is billable.
 
 // PriceClass is the class of the price of a resource a preview creates.
 type PriceClass string
@@ -54,6 +60,11 @@ type priceDecl struct {
 	why, whyRU string
 }
 
+// priceClasses are the classes of the kinds of resources previews create
+// (TestPriceClasses_EveryKindDeclared keeps the list whole: a new kind of
+// allResources without a line fails the build, so it gets a class by a
+// decision). classOf answers a kind without a line as paid_unpriced, the
+// cautious side, rather than fail the CLI in the person's terminal.
 var priceClasses = map[string]priceDecl{
 	ResourceVM:         {priceable: true},
 	ResourceDisk:       {priceable: true},
@@ -66,6 +77,7 @@ var priceClasses = map[string]priceDecl{
 		zeroRU: "хранение, операции и исходящий трафик бакета"},
 	ResourceDiskResize: {why: "evo does not price the growth of a disk",
 		whyRU: "evo не считает цену увеличения диска"},
+	// No price before the calculator: D17.
 	ResourceK8sCluster: {why: "no price of Managed Kubernetes before the calculator",
 		whyRU: "цены Managed Kubernetes нет до калькулятора"},
 	ResourceK8sNodePool: {why: "no price of Managed Kubernetes before the calculator",
@@ -96,6 +108,8 @@ var priceClasses = map[string]priceDecl{
 		zeroRU: "пустая VPC бесплатна; тарифицируемые ресурсы внутри неё оплачиваются по своим тарифам"},
 	ResourceS3Object: {why: "its storage and the upload are billed by the tariff of Object Storage",
 		whyRU: "хранение и загрузка оплачиваются по тарифу Object Storage"},
+	// No line of the tariffs names these: «count it as billable» rather
+	// than a «0» no tariff states (owner's decisions 22.10 and 31.10).
 	ResourceImage: {why: "no line of the tariffs names it",
 		whyRU: "в тарифах строки для него нет"},
 	ResourceSecret: {why: "no line of the tariffs names it",

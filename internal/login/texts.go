@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package login
@@ -7,11 +8,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/product"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/product"
 )
+
+// Every text of evo login and logout is here. The Russian texts are the
+// final set of «Тексты входа — редактура» (docs/internal/briefs/
+// login-texts.md, #1022), with the conditions of «Риск», conclusion 28; a
+// new edition is a change of these strings, not of the code (#986). The
+// page names the actions and «Evolution CMCP», the terminal the commands
+// and evo (D34, variant A). No «ё» (the owner's decision 05.11).
 
 // day is a date as the texts write it: 05.12.2026.
 func day(t time.Time) string { return t.Local().Format("02.01.2006") }
@@ -23,6 +31,10 @@ func tHeading() string {
 }
 func tProject() string { return i18n.T("Project", "Проект") }
 
+// tPageUntil: after the wait the page's button meets a closed loopback,
+// and the browser shows only an error of the connection — so the line
+// says what to do then (FB182-4). It stands in the header by the
+// person's e-mail (V3), one line.
 func tPageUntil(t time.Time) string {
 	clock := t.Local().Format("15:04")
 	return i18n.Tf("This page works until %s. Later, go back to the terminal and run evo login again",
@@ -39,6 +51,9 @@ func tEnvProjectNoRight() string {
 		"Проект из CLOUDRU_PROJECT_ID не выбран: нужны права администратора проекта")
 }
 
+// tProfileProjectNoRight: the same for the project of the profile, which
+// the page checks without a caption (conclusion 27) but explains when it
+// cannot (the owner's decision, #1000).
 func tProfileProjectNoRight() string {
 	return i18n.T("The project of the current evo profile is not selected: project administrator rights are required",
 		"Проект текущего профиля evo не выбран: нужны права администратора проекта")
@@ -47,6 +62,8 @@ func tNoRightMark() string {
 	return i18n.T("project administrator rights required", "нужны права администратора проекта")
 }
 
+// tNoRightNote and eNoRightHint name the way of a person without the right
+// («Риск», conclusion 28.2): the administrator makes the account and key.
 func tNoRightNote() string {
 	return i18n.T("If you are not a project administrator, ask the project administrator to create a service account with the required role and a key for you in the Cloud.ru console",
 		"Если прав администратора в проекте нет, попросите администратора проекта создать для вас сервисный аккаунт с нужной ролью и ключ в личном кабинете Cloud.ru")
@@ -74,6 +91,11 @@ func tAgentWarnTitle() string {
 	return i18n.T("The agent will get project administrator rights", "Агент получит права администратора проекта")
 }
 
+// tAgentWarn is the visible warning of a key for an agent: the right to
+// manage service accounts and keys stays in it, one phrase — the agent can
+// issue itself a key that outlives evo logout (the owner's decision of
+// 11.11, «Риск», conclusion 100.3). The term is the plan's, the way back
+// the hint's and the result's.
 func tAgentWarn() string {
 	return i18n.Tf("It can create, modify and delete any resources of the project, including those not created through %s, and manage service accounts and keys",
 		"Сможет создавать, изменять и удалять любые ресурсы проекта, в том числе созданные не через %s, а также управлять сервисными аккаунтами и ключами",
@@ -85,11 +107,16 @@ func tForeverInConsole() string {
 	return i18n.T("Keys that never expire can be created only in the Cloud.ru console", "Бессрочные ключи создаются только в личном кабинете Cloud.ru")
 }
 
+// tUnchecked is the one mark of the right on the page and in the terminal
+// (conclusions 26.5 and 28.1): what evaluate answered, by the list.
+// tUnchecked: the platform did not confirm the right beforehand; its
+// reason is in the details, not here («Риск», conclusion 35.4).
 func tUnchecked() string {
 	return i18n.T("The right could not be checked beforehand. If there is no access, Cloud.ru will refuse to create the account, and nothing will be left behind",
 		"Заранее проверить право не удалось. Если доступа нет, Cloud.ru откажет при создании аккаунта, и ничего не останется")
 }
 
+// The reasons of tUnchecked: what evaluate answered («Риск», R-49).
 func tEvaluateFailed(err string) string {
 	return i18n.Tf("evaluate returned %s", "evaluate ответил %s", err)
 }
@@ -200,9 +227,15 @@ func tPlanReplace(key string) string {
 	return i18n.Tf("The previous key %s on this computer will be deleted", "Прежний ключ %s на этом компьютере будет удален", key)
 }
 
+// tGrant is the main button: no project on it — the project is the plan's
+// line above it, the organization the list's caption (the owner's decision
+// of 11.11, «Риск», conclusion 100.1, R-71).
 func tGrant() string  { return i18n.T("Grant access", "Выдать доступ") }
 func tCancel() string { return i18n.T("Cancel", "Отмена") }
 
+// tSecretNote stays visible whole: the owner's decisions of 11.11 moved
+// three explanations into hints, not this one (R-47); the hint says who
+// makes the key.
 func tSecretNote() string {
 	return i18n.T("The key's secret never passes through the browser and is never shown", "Секрет ключа не проходит через браузер и нигде не показывается")
 }
@@ -297,6 +330,8 @@ func tNotComplete() string {
 	return i18n.T("Access could not be granted", "Не удалось выдать доступ")
 }
 
+// tSignInFailed, tNotGranted and tNothingMade: the error page of a step
+// before any write («Риск», conclusion 57).
 func tSignInFailed() string { return i18n.T("Sign-in failed", "Вход не выполнен") }
 func tNotGranted() string   { return i18n.T("Access not granted", "Доступ не выдан") }
 func tNothingMade() string {
@@ -325,16 +360,28 @@ func tForeignTitle() string {
 	return i18n.T("The request is not of the current sign-in", "Запрос не относится к текущему входу")
 }
 
+// tAlreadyOpen is the answer to a second callback of this login: the link
+// opened again (or reloaded) after the first one took the code. The page
+// of the first one works — «sign in again» burned it (release audit 1.8,
+// L5, Grok R1b №7).
 func tAlreadyOpen() string {
 	return i18n.T("This sign-in is already under way: go back to the page of evo opened first in this browser (or to the terminal). A second evo login does not start while this one waits (STATE_LOCKED); to start over, finish or cancel this one in the terminal",
 		"Этот вход уже идет: вернитесь к странице evo, открытой первой в этом браузере (или в терминал). Второй evo login не начнется, пока идет этот (STATE_LOCKED); чтобы начать заново — завершите или отмените этот в терминале")
 }
 
+// tForeign answers a request that is not of this login. It sends back to
+// the login that waits, not to a second one: that does not start while
+// this one waits (STATE_LOCKED; «Риск», conclusion 58, № 22). The Host,
+// the Origin and the token of the consent share it: a forgery learns
+// nothing of which check failed (R-47).
 func tForeign() string {
 	return i18n.T("This request does not belong to the current sign-in of evo. Go back to the page the sign-in opened, or to the terminal",
 		"Запрос не относится к текущему входу evo. Вернитесь к странице, которую открыл вход, или в терминал")
 }
 
+// tNoProviderAnswer answers a callback with this login's own state but
+// neither a code nor an error: no answer of the provider (a reload cut
+// short), and the login waits on (№ 10; #1173, R-71).
 func tNoProviderAnswer() string {
 	return i18n.T("This address of the sign-in has no answer of Cloud.ru: neither a code nor an error. The sign-in still waits: go back to the tab of the Cloud.ru sign-in and finish it, or cancel it in the terminal",
 		"В этом адресе входа нет ответа Cloud.ru — ни кода, ни ошибки. Вход еще ждет: вернитесь на вкладку входа в Cloud.ru и завершите его или отмените вход в терминале")
@@ -365,6 +412,7 @@ func tAgentRevokeLine() string {
 		"Отозвать раньше: evo logout удалит ключ, роль снимается в личном кабинете Cloud.ru")
 }
 
+// tOpenPage is said once before the browser (D34, variant A).
 func tOpenPage() string {
 	return i18n.Tf("The %s page will open", "Откроется страница %s", product.PageName)
 }
@@ -494,10 +542,15 @@ func TResultCheck(profile string) string {
 	return i18n.Tf("Check: evo whoami --profile %s", "Проверка: evo whoami --profile %s", profile)
 }
 
+// TResultForAgent: after a key for «Мне», the way to a key for an agent
+// («Риск», addition to conclusion 34).
 func TResultForAgent() string {
 	return i18n.T("A key for an agent: evo login --for agent", "Ключ агенту: evo login --for agent")
 }
 
+// TResultSetupAgent: after a key for an agent, the way to connect the
+// agent to it — evo agent setup connects the default profile unless told
+// (R-72, «Риск», conclusion 79).
 func TResultSetupAgent(profile string) string {
 	return i18n.Tf("Connect the agent to this key: evo agent setup --client <client> --profile %s (the clients: evo agent setup --help)",
 		"Подключите агента к этому ключу: evo agent setup --client <клиент> --profile %s (клиенты: evo agent setup --help)", profile)
@@ -514,8 +567,12 @@ func eNoYesHint() string {
 		"Запустите evo login без --yes. Доступ выдает человек кнопкой на странице. Повтор с --yes не поможет.")
 }
 
+// RefuseYes is the refusal of evo login --yes, before any request: the
+// consent is the page's («Риск», conclusion 24).
 func RefuseYes() error { return clierrors.New(clierrors.CodeUsage, eNoYes(), eNoYesHint()) }
 
+// RefuseDryRun: evo login has no preview — what it would do is the page's
+// to show and the person's to grant (plan 1.8, #1095, rounds 1–2).
 func RefuseDryRun() error {
 	return clierrors.New(clierrors.CodeUsage,
 		i18n.T("evo login has no --dry-run: what is granted is shown and chosen on the consent page, nothing is made before the button",
@@ -524,6 +581,9 @@ func RefuseDryRun() error {
 			"Запустите evo login без --dry-run; чтобы уйти, ничего не выдав, нажмите «Отмена» на странице."))
 }
 
+// RefuseScopeFlag: evo login takes no --project-id or --region of the
+// other commands; it skipped them silently, and evo login --project-id
+// looked like a choice of the project (plan 1.8, #1095, round 4).
 func RefuseScopeFlag(flag string) error {
 	if flag == "project-id" {
 		return clierrors.New(clierrors.CodeUsage,
@@ -566,6 +626,7 @@ func eNoRightHint() string {
 		"Попросите администратора проекта создать для вас сервисный аккаунт с нужной ролью и ключ в личном кабинете Cloud.ru. Повтор не поможет.")
 }
 
+// eForbidden: the platform's 403 at the first write («Риск», R-49).
 func eForbidden(project string) string {
 	return i18n.Tf("not enough rights to grant access in the project “%s”: Cloud.ru refused", "недостаточно прав для выдачи доступа в проекте «%s»: Cloud.ru отказал", project)
 }
@@ -574,6 +635,8 @@ func eNotComplete(cause string, made, undone, left []string) string {
 		cause, listed(made), listed(undone), listed(left))
 }
 
+// listed is a list of what a rollback met, by commas; an empty one is
+// «nothing», not «[]» (finding 24 of 1.8, «Риск», conclusion 58).
 func listed(what []string) string {
 	if len(what) == 0 {
 		return i18n.T("nothing", "ничего")
@@ -658,6 +721,8 @@ func tNothingLeft() string {
 	return i18n.T("Nothing was left behind.", "Ничего не осталось.")
 }
 
+// What Cloud.ru did not do at a write: the first words of its refusal,
+// the platform's own follow («Риск», conclusion 35.3).
 func eNotCreatedAccount() string {
 	return i18n.T("Cloud.ru did not create the service account", "Cloud.ru не создал сервисный аккаунт")
 }
@@ -734,6 +799,11 @@ func waitText(wait time.Duration) string {
 	return i18n.Tf("%d min", "%d мин", int(wait.Minutes()))
 }
 
+// eLoginRunning: another evo login waits for the browser on this computer
+// («Риск», conclusion 35.1: no advice to kill it).
+// eLoginRunning names the configuration directory the lock is on: one
+// login per directory, not per computer — another CLOUDRU_CONFIG_DIR has
+// its own (D55; findings ledger 1.8, № 131).
 func eLoginRunning(dir string, port int) string {
 	if port == 0 {
 		return i18n.Tf("another evo login with the configuration directory %s is waiting in the browser; nothing was started",
@@ -747,6 +817,11 @@ func eLoginRunningHint() string {
 		"Завершите или отмените тот вход, затем запустите evo login снова.")
 }
 
+// eProvider is the provider's error at the callback. A known code of OAuth
+// reads as words, the code and the provider's description in brackets for
+// the support; an unknown one as the provider sent it (№ 23, «Риск»,
+// conclusion 58). The description is cut and quoted (oneLine), the page
+// escapes it.
 func eProvider(code, description string) string {
 	what := oneLine(code + ": " + description)
 	if known, ok := oauthErrors[code]; ok {
@@ -759,6 +834,10 @@ func eProvider(code, description string) string {
 	return i18n.Tf("Cloud.ru rejected the sign-in: %s; nothing was created", "Cloud.ru отклонил вход: %s; ничего не создано", what)
 }
 
+// oauthError is a code of an error of the authorization request in words,
+// and its hint when it is not the general one: unauthorized_client and
+// invalid_scope are of the client evo in Cloud.ru, not of the person's
+// account («Риск», conclusion 63).
 type oauthError struct{ words, hint func() string }
 
 // oauthErrors are the codes of an error of the authorization request
@@ -831,6 +910,8 @@ func eKeyLeft(keyID string, err error) string {
 	return i18n.Tf("the previous key %s was not deleted: %v. Delete it in the Cloud.ru console", "прежний ключ %s не удален: %v. Удалите его в личном кабинете Cloud.ru", keyID, err)
 }
 
+// tAt names the step of a refusal and the HTTP status of the answer that
+// made it, when one did (#981).
 func tAt(step string, status int) string {
 	if status != 0 {
 		return i18n.Tf(" (step %s, HTTP %d)", " (шаг %s, HTTP %d)", step, status)
@@ -868,6 +949,8 @@ func tUndoAccount(account string) string {
 }
 func tUndoKey() string { return i18n.T("access key", "ключ доступа") }
 
+// tKeyMaybeLeft, eKeyOutcomeUnknown, eKeyOutcomeUnknownHint: the answer to
+// the issue of the key was lost — the key may be in the cloud (FB180-3).
 func tKeyMaybeLeft() string {
 	return i18n.T("the access key, if Cloud.ru issued it (the answer was lost)", "ключ доступа, если Cloud.ru его выдал (ответ потерян)")
 }
@@ -905,6 +988,9 @@ func TAgentKeyWarning(profile string) string {
 		profile, auth.LoginRoleDisplayName)
 }
 
+// TAgentProfileNotChosen: evo agent setup without --profile connects
+// profile while agentProfile holds the key evo login made for an agent:
+// the agent would work with the person's key (R-72, «Риск», conclusion 79).
 func TAgentProfileNotChosen(profile, agentProfile string) string {
 	return i18n.Tf("the client is connected to the profile “%s”: the agent will work with the key of this profile. The key evo login made for an agent is in the profile “%s” — to connect the agent to it, run the same command with --profile %s",
 		"клиент подключается к профилю «%s»: агент будет работать ключом этого профиля. Ключ, выданный агенту через evo login, — в профиле «%s»; чтобы подключить агента к нему, повторите команду с --profile %s",
@@ -945,6 +1031,8 @@ func TLogoutDone(profile string, key any) string {
 		"Профиль «%s» удален, %s. Сервисный аккаунт остался в проекте", profile, keyWords(key))
 }
 
+// keyWords is the status of the key in logout's answer, in words: the
+// line said «key: deleted» in English (plan 1.8, B-5 round 3 (в)).
 func keyWords(key any) string {
 	switch key {
 	case KeyDeleted:
@@ -964,11 +1052,18 @@ func TLogoutTokensUntil(t time.Time) string {
 		"токены, выданные по этому ключу раньше (например, запущенному evo mcp), действуют не дольше чем до %s", t.Local().Format("15:04"))
 }
 
+// TLogoutRejected: IAM refused the key, so evo could neither check nor
+// delete it; the profile was deleted all the same.
+// It names both ids, as eKeyNotDeleted does: the console lists the key by
+// its id in IAM («Риск», conclusion 42).
 func TLogoutRejected(keyID, accessKeyID string) string {
 	return i18n.Tf("IAM does not accept the key %s (id in IAM %s): it was revoked, expired or its secret is wrong, so evo cannot delete it. If the key is still listed in the Cloud.ru console (“Service accounts” → the account → “Access keys”), delete it there",
 		"IAM не принимает ключ %s (id в IAM %s): он отозван, истек или секрет неверен, поэтому evo не может его удалить. Если ключ еще виден в личном кабинете Cloud.ru («Сервисные аккаунты» → аккаунт → «Ключи доступа»), удалите его там", keyID, accessKeyID)
 }
 
+// eKeyNotDeleted names the key by its Key ID, as the preview did, and by
+// its id in IAM, as the console does: the two ids went without labels
+// (plan 1.8, B-5 round 3 (в)).
 func eKeyNotDeleted(keyID, accessKeyID string, err error) string {
 	return i18n.Tf("the access key %s (id in IAM %s) was not deleted: %v; the profile was kept",
 		"ключ доступа %s (id в IAM %s) не удален: %v; профиль сохранен", keyID, accessKeyID, err)
@@ -1063,6 +1158,7 @@ func EConfigDirHint() string {
 		"Откройте каталог на запись или укажите в CLOUDRU_CONFIG_DIR другой, затем запустите evo login снова.")
 }
 
+// TProfileHasKey and TEnvKeyWins: said before the browser (#1095 (и)).
 func TProfileHasKey(profile string) string {
 	return i18n.Tf("The profile “%s” already has an access key: after the sign-in the new key replaces it.",
 		"В профиле «%s» уже есть ключ доступа: после входа его заменит новый.", profile)

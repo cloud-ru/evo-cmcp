@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package errors
@@ -17,7 +18,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 const (

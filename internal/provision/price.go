@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -9,8 +10,8 @@ import (
 	"fmt"
 	"net/http"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // PriceCalculationRequest is the body of POST
@@ -39,6 +40,11 @@ type PriceFloatingIP struct {
 	Count  int    `json:"count"`
 }
 
+// PriceCalculation is the answer of price-calculation, in roubles. Keys
+// beyond these are ignored, missing ones stay 0. Seen live (api-probe,
+// 16.10.2026): image and mkp_image are 0 for every image, marketplace ones
+// included — the license of an image is not in the price; two Astra
+// marketplace images answer 422 (sku_identifier cannot be blank).
 type PriceCalculation struct {
 	Flavor          float64 `json:"flavor"`
 	Image           float64 `json:"image"`

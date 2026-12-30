@@ -1,16 +1,19 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
 
 import (
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // DefaultBootDiskGB is the boot disk size used when none is configured.
 const DefaultBootDiskGB = 10
 
+// CheckBootDiskGB refuses a negative boot disk size with USAGE: --disk-size
+// -5 silently became 10 GB (QA-14). 0 means unset, the default.
 func CheckBootDiskGB(gb int) error {
 	if gb >= 0 {
 		return nil

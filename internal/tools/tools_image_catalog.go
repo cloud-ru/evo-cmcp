@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,16 +11,18 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // imageListSchema is the schema of image_list and of its alias list_images.
 func imageListSchema() map[string]any {
+	// The values as enumProp lists them, so checkedArgs refuses others
+	// (a []string enum it did not read, G13-1).
 	typ := enumProp("Only this type. Default: all three.", images.Types...)
 	return objSchema(map[string]any{
 		"query": strProp("Substring of the name or display name, case-insensitive, e.g. 'ubuntu'. Default: the whole catalogue."),
@@ -225,6 +228,9 @@ func imageRefNotBoth() error {
 // metadata fields only with full=true: they are kilobytes of an agent's
 // context.
 func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (string, bool) {
+	// Both: the image was taken and image_id dropped without a word (QA
+	// 20.10, QA-11); one of only spaces was dropped as well (break r4,
+	// R4-11).
 	ref, _, err := oneOfArgs(args, imageRefNotBoth(), "image", "image_id")
 	if err != nil {
 		return errResult(err), true

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -11,10 +12,14 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
+// otherEvoChecks names every evo in PATH that is not this one, with its
+// version (#718, T7): the shell runs and completes from the first evo in
+// PATH, the person may have upgraded another — the version and the Tab
+// they see then differ.
 func otherEvoChecks() []tools.DoctorCheck {
 	self := ""
 	if exe, err := os.Executable(); err == nil {
@@ -86,6 +91,12 @@ func sameFile(p string) string {
 // -trimpath (.goreleaser.yaml), and then Go records no -ldflags.
 var ldflagsVersion = regexp.MustCompile(`-X[= ]main\.version=([^\s'"]+)`)
 
+// evoVersionOf reads the version of the evo at path from its build
+// information, without running it: the file may be anyone's, and a run
+// would hand it the environment — the keys of evo among it (§4). A release
+// has it as the main module's version, which Go (1.24 and later) takes
+// from the git tag of the build; a local build — from -ldflags. A file
+// that is no Go binary, or has no version, is named without one.
 func evoVersionOf(path string) string {
 	bi, err := buildinfo.ReadFile(path)
 	if err != nil {

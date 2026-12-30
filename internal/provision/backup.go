@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -10,6 +11,11 @@ import (
 	"net/http"
 )
 
+// BackupAPI reads the backups of VMs and disks: /api/v1/backups of the
+// compute API (compute/openapi-v3.yaml; brief docs/internal/briefs/backups.md).
+// It is an interface of its own, not a part of CloudAPI: the fakes of
+// CloudAPI do not know backups, and a tool asks the engine's client for it
+// (release plan 1.9, wave В5: the files of CloudAPI are «разработка A»'s).
 type BackupAPI interface {
 	ListBackups(ctx context.Context, projectID string) ([]map[string]any, error)
 	GetBackup(ctx context.Context, backupID string) (map[string]any, error)
@@ -28,6 +34,10 @@ type RestoreDiskConfig struct {
 	Description  string `json:"description,omitempty"`
 }
 
+// CreateBackupReq is the body of POST /api/v1/backups: what evo sends, and
+// nothing more (CreateBackupRequestSchema: name, project_id and resource
+// are required). Tags (wave В6) and a protection plan (a brief of its own)
+// are not sent: docs/internal/briefs/backups.md.
 type CreateBackupReq struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
@@ -98,6 +108,12 @@ func (a *CloudRuAdapter) DeleteBackup(ctx context.Context, backupID string) erro
 	return resp.Body.Close()
 }
 
+// RestoreBackup restores a disk backup into a new disk (POST
+// /api/v1/backups/{id}/action, action restore). The answer is the backup,
+// not the new disk: the platform does not name it (UpdateBackupResponseSchema),
+// and the caller finds it by its name. The disk the backup was made of is
+// not changed (two runs of Г-16). A POST is not repeated after a dropped
+// connection (computeRetry).
 func (a *CloudRuAdapter) RestoreBackup(ctx context.Context, backupID string, cfg RestoreDiskConfig) (map[string]any, error) {
 	body, err := json.Marshal(map[string]any{"action": "restore", "resource": map[string]any{"target_config": cfg}})
 	if err != nil {

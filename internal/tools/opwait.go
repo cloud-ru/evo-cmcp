@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -12,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // opwait: a single, uniform "wait for an async operation" contract shared by every
@@ -24,6 +25,8 @@ import (
 // raw get/list every 2-3s. Single resource → optional capped wait here; multi-step
 // orchestration → stack_status owns the waiting. No blocking beyond the cap.
 
+// opWaitMaxSeconds is the longest wait_seconds of an *_operation tool: D69's
+// budget of an MCP call (MCPCallBudget), in the schema (opWaitProp).
 const opWaitMaxSeconds = int(MCPCallBudget / time.Second)
 
 // opWaitDescRU is wait_seconds of the *_operation tools in the CLI's
@@ -174,6 +177,10 @@ func sleepShowing(ctx context.Context, d time.Duration, wait *engine.WaitLine) e
 	}
 }
 
+// opState is the state an operation reports (status, state or phase), as
+// the wait line shows it: a state of the cloud quoted on one line — a line
+// of progress has no marker — and evo's own done=… as it is (A19-12,
+// #2432).
 func opState(m map[string]any) string {
 	for _, k := range []string{"status", "state", "phase"} {
 		if v, ok := m[k].(string); ok && v != "" {
@@ -186,6 +193,8 @@ func opState(m map[string]any) string {
 	return ""
 }
 
+// stillRunning marks an operation the wait gave up on: done=false alone
+// read as an answer, not as "still going" (release audit re-run, N-08).
 func stillRunning(m map[string]any, note string) map[string]any {
 	out := make(map[string]any, len(m)+2)
 	for k, v := range m {
@@ -196,6 +205,11 @@ func stillRunning(m map[string]any, note string) map[string]any {
 	return out
 }
 
+// nextStep puts into an answer that a budget or wait=false cut short the
+// tool to call next and its arguments (D69): the machine's next step,
+// beside the text of "next" for the person. A scope argument with no value
+// is left out: the next call would be refused for it (D100), and an agent
+// follows next_args to the letter.
 func nextStep(answer map[string]any, tool string, args map[string]any) {
 	next := make(map[string]any, len(args))
 	for k, v := range args {
@@ -208,6 +222,11 @@ func nextStep(answer map[string]any, tool string, args map[string]any) {
 	answer["next_args"] = next
 }
 
+// waitReads is what a wait knows of its reads of the resource: when one
+// last saw it, and how many after that did not (a fault of the network, a
+// 5xx, a list that does not show it). A wait that ends at its limit names
+// the state it last read; this says how old that reading is (CLAUDE.md §6,
+// axis 2; plan 1.9, the line of #2216, cloud-e2e 228).
 type waitReads struct {
 	lastSeen time.Time // the last read that saw the resource; zero for none
 	failed   int       // the reads after it that did not
@@ -230,6 +249,23 @@ func readsPut(w waitReads, fields map[string]any) map[string]any {
 	return fields
 }
 
+// waitState polls the state of a resource until done says the state ends
+// the wait, at the VM poll interval (Engine.Timings.VMPollInterval, 5 s by
+// default), for at most limit (or Timings.VMPollTimeout when shorter). read
+// gives the state and whether the read saw the resource; a read that did
+// not (a fault of the network, a 5xx) is tried again, and read's error
+// ends the wait at once — the resource is not there any more, and a wait
+// that went on would answer «still on its way» for what is gone. waiting words each state that does not end the wait,
+// and the wait says it when the state changes: a wait is not silent, in the CLI and over MCP alike
+// (CLAUDE.md §6, axis 2); while the state stays, a line with the state and
+// the time waited goes out every Engine.ProgressInterval, so a resource that
+// stands in one state for the whole wait does not leave it silent. It
+// returns the last state read and how the wait ended: by done (err is done's), by its own limit (timedOut is how long it
+// waited) or by the budget of an MCP call (atLimit, D69) — the resource
+// goes on in the cloud, and the caller answers its state and the next
+// step, not an error — and what it knows of its reads (reads): the last
+// state may be old, and an answer at the limit says so (waitReads.put).
+// One loop for disk and VM state changes (D99, items 4 and 5).
 func waitState(ctx context.Context, eng *engine.Engine, limit time.Duration,
 	read func(context.Context) (state string, seen bool, err error), waiting func(state string) string,
 	done func(state string) (bool, error)) (last string, timedOut time.Duration, atLimit bool, reads waitReads, err error) {
@@ -242,6 +278,7 @@ func waitState(ctx context.Context, eng *engine.Engine, limit time.Duration,
 	if t := eng.Timings.VMPollTimeout; t > 0 && t < timeout {
 		timeout = t
 	}
+	// Within an MCP call the call's budget ends the wait too (D69).
 	timeout, capped := callBound(ctx, timeout)
 	deadline := time.Now().Add(timeout)
 	last = "unknown"

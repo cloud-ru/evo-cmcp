@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -9,17 +10,22 @@ import (
 	"strconv"
 	"strings"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // vmStoppedStates are the states of a VM that vm_stop leaves or goes
 // through: nothing on such a VM answers — not SSH, not its service.
 var vmStoppedStates = map[string]bool{"stopped": true, "stopping": true}
 
-var vmTransitStates = map[string]bool{"starting": true, "rebooting": true}
+// vmTransitStates are the states a VM can go through after a start, reboot or rebuild
+// on its way to running: SSH and the service may not answer yet. A command
+// goes its way and waits as it did (D104), and a failure then names the
+// state as its cause (VMInTransitError; the interim delta audit of 1.9,
+// FB19I-5).
+var vmTransitStates = map[string]bool{"starting": true, "rebooting": true, "rebuilding": true}
 
 // VMStateCovered reports whether logs, verify and deploy say something of a
 // VM in state beyond the failure of SSH or of the probe: stopped, or on its
@@ -27,6 +33,11 @@ var vmTransitStates = map[string]bool{"starting": true, "rebooting": true}
 // covered — the tools test checks it against their actions.
 func VMStateCovered(state string) bool { return vmStoppedStates[state] || vmTransitStates[state] }
 
+// VMStoppedError is the answer of logs, verify and deploy for a deployment
+// whose VM is stopped or stopping (D104; «Риск», conclusion 132, У2): SSH and
+// the probe would only time out on it, and a failure with no cause reads
+// as a broken deployment — to be deleted and made again, with the data of
+// the VM. The way on is vm_start, never a delete.
 type VMStoppedError struct {
 	State string
 	err   *clerrors.CLIError

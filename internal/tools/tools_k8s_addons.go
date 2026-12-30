@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -11,11 +12,19 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/mk8s"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/mk8s"
 )
+
+// Addons of Managed Kubernetes: k8s_addons (the catalogue), k8s_addon_versions
+// (the releases of one addon) and k8s_add_addon (install one into a
+// cluster). The catalogue is read-only, but the API reads it per project
+// (projectId is required: without a project these tools answer
+// CONFIG_INVALID before any request); installing was
+// live-verified with cert-manager (docs/internal/standalone/BACKLOG.md
+// [k8s-addons]).
 
 // addonRow is one compact row of k8s_addons.
 type addonRow struct {
@@ -97,6 +106,10 @@ func findAddon(ctx context.Context, cli *mk8s.Client, name string) (mk8s.Addon, 
 	return mk8s.Addon{}, addonNotFound(all, name)
 }
 
+// addonNotFound is the NOT_FOUND of an addon name the catalogue all does
+// not have, with the similar names it has. They are the catalogue's words:
+// each is quoted (quoteCloud) before they are joined (Астра, the full
+// audit of 14.11, finding 09).
 func addonNotFound(all []mk8s.Addon, name string) error {
 	hint := i18n.T("List the addons: evo k8s addons <substring> (MCP: k8s_addons query=…).",
 		"Список плагинов: evo k8s addons <подстрока> (MCP: k8s_addons query=…).")
@@ -198,6 +211,10 @@ func (s *Registry) handleK8sAddonVersions(ctx context.Context, args map[string]a
 	} else {
 		out["note"] = "No installable release (all END_OF_LIFE or INACTIVE)."
 	}
+	// The name the catalogue words is its text (Астра, the full audit of
+	// 14.11, finding 05) — marked here, not by Decl.Untrusted, whose
+	// marker decodes the answer again and sorts the keys of the schema the
+	// person reads.
 	if addon.DisplayName != "" {
 		cloudText(out, "display_name")
 	}
@@ -366,6 +383,8 @@ func planAddon(ctx context.Context, cli *mk8s.Client, clusterID, name, version s
 		}
 		p.release = rel
 		if m := mk8s.NormalizeMode(rel.Mode); m != mk8s.ModeActive {
+			// The version and a mode evo does not know are the catalogue's
+			// words: quoted (Астра, #1942).
 			mode := i18n.T("no mode", "режим не указан")
 			if m != "" {
 				mode = quoteCloud(m)
@@ -460,6 +479,8 @@ func (p *addonPlan) preview(clusterID, resolveMode string, configKeys []string) 
 	cp.Add("cluster_id", clusterID)
 	cp.Add("cluster_name", p.clusterName)
 	cp.Add("version", r.AppVersion)
+	// evo picks the latest version when the call names none: the person
+	// sees it beside the version (CLAUDE.md §6, axis 4).
 	cp.Add("version_from", p.versionFrom())
 	cp.Add("addon_version", r.AddonVersion)
 	if m := mk8s.NormalizeMode(r.Mode); m != mk8s.ModeActive {
@@ -532,6 +553,10 @@ func (s *Registry) planK8sAddAddon(ctx context.Context, args map[string]any) (*P
 			i18n.Tf("Versions and their requirements: evo k8s addon-versions %s; worker nodes: evo k8s add-nodepool.",
 				"Версии и их требования: evo k8s addon-versions %s; рабочие узлы: evo k8s add-nodepool.", plan.addon.Name))
 	}
+	// A repeat on a cluster that has the addon: the question is asked as
+	// before, and says what this call does to the installed one — by the
+	// resolve_mode it sends (release plan 1.9, «Повтор у выпущенных
+	// инструментов», п. 4).
 	if plan.installed != nil && *plan.installed {
 		if resolveMode == mk8s.DefaultResolveMode {
 			plan.warnings = append(plan.warnings, i18n.Tf("%s is already installed in this cluster: with resolve_mode NONE its objects are kept, and the install may fail",
@@ -580,6 +605,11 @@ func (s *Registry) planK8sAddAddon(ctx context.Context, args map[string]any) (*P
 			}
 			return errResult(err), true
 		}
+		// The namespace is the catalogue's word: the note names its field,
+		// not its value, and stays evo's text; the field is marked
+		// (Астра, #1925; «Риск», conclusion 247, the remainder 1 —
+		// k8s_kubectl splits args by spaces, so a quoted value would not
+		// run).
 		check := "get pods -A"
 		if r.AddonNamespace != "" {
 			check = "get pods -n <namespace>"

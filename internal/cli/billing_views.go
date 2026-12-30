@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -12,9 +13,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
+
+// The billing commands (balance, consumption, finops) print a report for a
+// human, not the generic FIELD/VALUE table with raw floats and the English
+// keys of the answer (dogfood №5): whole rubles with a digit separator, the
+// period as dates and days, Russian words for the answer's state. The
+// totals and service rows carry both sums, including and excluding VAT
+// (with VAT first, as the price preview and the invoice); the growth rows
+// are including VAT. The runway and the budget are on the sums excluding
+// VAT, as the tool computes them, and say so. --json prints the tool's
+// answer as is, at full precision.
 
 // rub is a sum in whole rubles with a digit separator and ₽: "14 998 ₽"
 // ("14,998 ₽" in English); a sum under a ruble is "< 1 ₽", not a zero. The
@@ -51,9 +63,6 @@ func rub(v float64) string {
 func withAndWithoutVAT(withVAT, withoutVAT float64) string {
 	return i18n.Tf("%s with VAT · %s without VAT", "%s с НДС · %s без НДС", rub(withVAT), rub(withoutVAT))
 }
-
-// billingNow is the clock of the period's year; a test sets it.
-var billingNow = time.Now
 
 const billingDay = "2006-01-02"
 
@@ -216,7 +225,7 @@ func renderBillingFinops(p *output.Printer, w io.Writer, text string) error {
 		fmt.Fprintln(w, text)
 		return nil
 	}
-	now := billingNow()
+	now := clock.Now().UTC()
 	fmt.Fprintln(w, output.SanitizeCell(i18n.T("FinOps report: ", "Отчёт FinOps: ")+
 		billingScopeOf(a.Scope, a.Project, a.Agreement)+" · "+billingPeriod(a.Period.Start, a.Period.End, now)))
 
@@ -310,7 +319,7 @@ func renderBillingConsumption(p *output.Printer, w io.Writer, text string) error
 		return nil
 	}
 	fmt.Fprintln(w, output.SanitizeCell(i18n.T("Consumption: ", "Потребление: ")+
-		billingScopeOf(a.Scope, a.Project, a.Agreement)+" · "+billingPeriod(a.Period.Start, a.Period.End, billingNow())))
+		billingScopeOf(a.Scope, a.Project, a.Agreement)+" · "+billingPeriod(a.Period.Start, a.Period.End, clock.Now().UTC())))
 	printCard(w, []cardLine{
 		{i18n.T("Total", "Итого"), withAndWithoutVAT(a.TotalVAT, a.Total)},
 		{i18n.T("Consumption rows", "Строк потребления"), strconv.Itoa(a.Records)},

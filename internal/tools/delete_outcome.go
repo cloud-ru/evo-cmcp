@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -16,11 +17,20 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
+
+// A delete answers how it ended, not only that it started (D74, as D66 for
+// dns_zone_delete; axis 3: «deleted» is a resource that is gone). The
+// delete reads its operation within the call's budget (D69):
+// done is deleted, an error is
+// a refusal with Cloud.ru's text, a wait the caller cancelled is
+// INTERRUPTED naming the delete already started, an operation still
+// running — or one that cannot be read — is deleting with the tool that
+// shows its end.
 
 // deleteWatch is a started delete whose end the answer waits for.
 type deleteWatch struct {
@@ -43,6 +53,10 @@ type deleteWatch struct {
 // operation. A variable only so that tests can shorten it.
 var deleteOutcomeWait = opWaitMaxSeconds
 
+// deleteOutcome is the answer of the delete w after the wait for its end;
+// with wait=false in the call's args it is deleting at once, reading
+// nothing (a script deleting many keeps its speed; the owner's decision
+// 03.11).
 func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (string, bool) {
 	// A delete with no operation (goneWatch: the resource is read until it
 	// is gone) names none: an empty operation_id read as one to wait for.
@@ -79,6 +93,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 		err = context.Canceled
 	}
 	if errors.Is(err, context.Canceled) {
+		// The delete is started: the answer names it (FB160-14).
 		if w.tool == "ca_delete" {
 			nextStep(fields, w.next, w.nextArgs)
 		}
@@ -403,6 +418,9 @@ func formatOpFailureDetail(ctx context.Context, msg, code any) (string, any) {
 	return i18n.T("operation failed", "операция завершилась ошибкой"), cleanCode
 }
 
+// deleteRefusal is the error of a delete Cloud.ru's operation ended with.
+// The platform's words and code are data, quoted on one line in the
+// sentence of evo (quoteCloud), as at k8s_nodepool_scale (FB19I-8).
 func deleteRefusal(ctx context.Context, w deleteWatch, msg, code any) error {
 	extra := httpretry.ActiveSecretsFromContext(ctx)
 	cleanMsg := ""

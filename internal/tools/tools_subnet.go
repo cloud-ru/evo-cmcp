@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -9,12 +10,12 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // Masks of a subnet the compute API accepts (PublicSubnetCreateRequest,
@@ -132,12 +133,18 @@ func subnetDNS(args map[string]any) ([]string, error) {
 	out := stringSliceArg(args, "dns_servers")
 	for i, v := range out {
 		if a, err := netip.ParseAddr(v); err != nil || !a.Is4() {
+			// The item by its place, not its text (#2484; the owner's rule
+			// of #2459: the form, without the value).
 			return nil, usageErr("dns_servers[%d]: the value is not an IPv4 address", "dns_servers[%d]: значение — не адрес IPv4", i)
 		}
 	}
 	return out, nil
 }
 
+// planSubnetCreate plans the create of a subnet (gate.go). Everything the
+// platform would refuse and evo can know without a write is refused
+// before the question (CLAUDE.md §6, axis 1); the preview names every
+// value of the POST (axis 4).
 func (s *Registry) planSubnetCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	name := stringArg(args, "name")
 	if name == "" {
@@ -205,6 +212,8 @@ func (s *Registry) planSubnetCreate(ctx context.Context, args map[string]any) (*
 	preview.Add("vpc_id", vpcID)
 	preview.Add("vpc_name", vpcName)
 	preview.Add("routed_network", routed)
+	// Without dns_servers evo sends none and the subnet has none (F8,
+	// agent runs of Grok on 1.6.0, 5 of 5): said before the question.
 	preview.Add("dns_servers", append([]string{}, dns...)) // [] rather than null
 	if len(dns) == 0 {
 		preview.Warnings = append(preview.Warnings, i18n.T(
@@ -313,6 +322,10 @@ func (s *Registry) subnetDeleteArgs(ctx context.Context, args map[string]any, co
 	}
 }
 
+// planSubnetDelete plans the delete of a subnet by id (gate.go). A subnet
+// the platform will not delete — can_delete false: a VM, a balancer or a
+// cluster is still in it, and the DELETE would be 405 — is refused before
+// the question and says what to remove first (CLAUDE.md §6, axis 3).
 func (s *Registry) planSubnetDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "subnet_id")
 	if id == "" {

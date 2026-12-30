@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package kubetools
@@ -7,7 +8,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // valueShorthands are the one-letter kubectl flags that always take a
@@ -23,6 +24,9 @@ type Flag struct {
 	HasVal    bool
 }
 
+// Label names the flag as kubectl does, without its value: the value may
+// be a secret (--token=…, --password=…) and a refusal does not repeat it
+// (#2353).
 func (fl Flag) Label() string {
 	if len(fl.Name) == 1 {
 		return "-" + fl.Name
@@ -73,11 +77,22 @@ var connectionFlags = map[string]bool{
 	"tls-server-name": true,
 }
 
+// evoGlobalFlags are evo's own CLI flags that kubectl does not have: in MCP
+// (or --arg args=...) they would otherwise reach child kubectl and echo any
+// '=value' back in its error (#2410). --dry-run and --profile are kubectl
+// flags too and are not listed here.
 var evoGlobalFlags = map[string]bool{
 	"json": true, "yes": true, "y": true, "verbose": true,
 	"no-color": true, "project-id": true, "region": true,
 }
 
+// CheckConnectionFlags refuses kubectl arguments that point the call at
+// another cluster or credentials than evo's kubeconfig, --kuberc (a
+// preferences file may set flag defaults; release audit, R-05), evo's own
+// flags (--json, --yes, …), and unknown -o / --output formats (which kubectl
+// would otherwise echo back in its error).
+// The words after "--" are the command run in a pod (exec, debug, run), not
+// kubectl flags.
 func CheckConnectionFlags(fields []string) error {
 	verb, _ := FirstCommandWord(fields)
 	for i := 0; i < len(fields); i++ {
@@ -215,6 +230,8 @@ func FirstCommandWord(fields []string) (string, int) {
 	return "", 0
 }
 
+// UnknownVerbError refuses an unknown kubectl command by its 1-based argument
+// position without echoing the word (#2353, #2410).
 func UnknownVerbError(word int) error {
 	return errors.New(i18n.Tf(
 		"word %d is not a known kubectl command; put a kubectl command first, flags after it",
@@ -222,6 +239,9 @@ func UnknownVerbError(word int) error {
 		word))
 }
 
+// Verbs are kubectl's own commands: a word of a command line that is one
+// of them may be named back; any other word may be a value, a secret
+// included (#2353).
 var Verbs = map[string]bool{
 	"get": true, "describe": true, "logs": true, "log": true, "top": true,
 	"version": true, "api-resources": true, "api-versions": true, "explain": true, "options": true, "help": true,

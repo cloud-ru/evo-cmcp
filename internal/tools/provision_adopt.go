@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -11,13 +12,13 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/floatingip"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // isAdoptableCreatingRecord reports whether deployment record d belongs to a
@@ -41,6 +42,15 @@ func isAdoptableCreatingRecord(ctx context.Context, eng *engine.Engine, d *state
 	return name == "" || d.VMName == name
 }
 
+// creatingVM is the VM an earlier provision of name left creating in this
+// folder — cut by the budget of its MCP call or by wait=false (D69) — with
+// its record: the repeat of the call adopts it and finishes it instead of
+// creating a second VM. The record is the evidence the VM is this folder's
+// own: a VM of the name the state does not hold is not adopted (D73). A
+// record whose VM the cloud no longer has is dropped only when drop is set
+// and continuedID is empty. A targeted 404 never drops the local record.
+// Both an explicit vm_id and a receipt bind the caller to the recorded VM.
+// Neither lets the caller create another VM if the original vanishes.
 func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID string, drop bool) (*state.DeploymentRecord, *provision.VM, error) {
 	cli := callerOf(ctx) != nil
 	// reviewProvisionRetry only binds a receipt when the caller supplied no
@@ -143,6 +153,13 @@ func provisionVMReadError(id string, err error) error {
 	return clierrors.New(reason, msg, "")
 }
 
+// provisionCreating is the answer of a provision whose VM is not running
+// when the call's budget or wait=false ends the wait (D69): not an error —
+// the VM, the state read last and the next step, the same call, which
+// adopts the VM (creatingVM). next_args leave out wait (wait=false would
+// answer this again), image_metadata (its values may be passwords; the
+// repeat does not use them), and one-use preview tokens (already spent by
+// the confirmed call that created the VM).
 func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, access provisionAccess, elapsedSec int, warning string, cliFlag ...bool) map[string]any {
 	cli := len(cliFlag) > 0 && cliFlag[0]
 	out := map[string]any{
@@ -160,6 +177,7 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 		delete(repeat, "preview_id")
 		repeat["name"] = vmName
 		repeat["confirmed"] = true
+		// The consent goes on for this VM and no other (continuedVM, D102).
 		repeat[continuedVMArg] = vmID
 		if cli {
 			out["next"] = i18n.Tf("The VM is still being created. Re-run evo vm create %s with --vm-id %[2]s from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. Check its state with evo vm get %[2]s.%[3]s",
@@ -191,11 +209,28 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 	return access.fields(out)
 }
 
+// continuedVMArg is the argument of provision and deploy_apply by which
+// the next step of a call cut before its VM ran (D69) names that VM: the
+// consent the step carries is for this VM, not for another of the name.
 const continuedVMArg = "vm_id"
 
 // continuedVMDesc is the description of continuedVMArg in a schema.
 const continuedVMDesc = "next_args VM"
 
+// continuedVM checks the VM a next step goes on with (D102; R-85, «Риск»,
+// conclusion 125). The step of provision and deploy_apply carries the
+// consent of the call it continues; the person consented to one VM. When
+// that VM is gone by the time of the step — deleted in the console, by
+// another agent — the step used to find nothing to adopt and make a
+// second billed VM, with a floating IP, on the consent of the first. A
+// call that names the VM it goes on with and does not find it makes
+// nothing: the refusal says so and names no next call — whether to make a
+// new VM is the person's decision, and a call without the argument asks.
+// A read that fails otherwise refuses too: what is not known to be there
+// is not gone on with. name is the name the call creates its VM under: a
+// VM of another name is not the one the call would adopt, and is refused
+// too. nil when the call names no VM (a call of its own, not a step) or
+// the VM is there under that name.
 func continuedVMStateReadError(ctx context.Context, id string, err error) error {
 	if callProject(ctx) != "" {
 		return state.UnavailableError(err)
@@ -332,6 +367,10 @@ func verifyContinuedVM(ctx context.Context, eng *engine.Engine, tool, id, name s
 		}
 		return err
 	}
+	// The VM is there, but it is not the one the call names: the adoption
+	// goes by the name, and under another name the call would make a new
+	// VM on the consent of this one (the check of the shared files of
+	// D102, «разработка B»).
 	if vm != nil {
 		if err := floatingip.ValidateVMID(vm.ID, id); err != nil {
 			return err

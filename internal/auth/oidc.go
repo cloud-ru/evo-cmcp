@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package auth
@@ -8,6 +9,10 @@ import (
 	"strings"
 )
 
+// The login table: every address and constant of Cloud.ru IAM's OpenID
+// Connect that evo sends a secret to — the access key of mk8s's token
+// exchange, the person's code and verifier of evo login — is here and only
+// here (A0-4, release plan 1.8; the contract of the login is B-1).
 const (
 	// OIDCIssuer is the issuer of Cloud.ru IAM's OpenID Connect: the iss of
 	// its tokens and the issuer its discovery document must name.
@@ -15,18 +20,31 @@ const (
 	// OIDCDiscoveryURL is the issuer's discovery document (OpenID Connect
 	// Discovery 1.0): the login takes its endpoints only from it.
 	OIDCDiscoveryURL = OIDCIssuer + "/.well-known/openid-configuration"
-	OIDCTokenURL     = "https://id.cloud.ru/auth/system/openid/token"
+	// OIDCTokenURL is the issuer's token endpoint, the one the mk8s
+	// cloudlogin exec-plugin exchanges the access key at: written out, so
+	// the contract check (scripts/api-contract-check.py) sees the request;
+	// TestLoginTable holds it to the issuer.
+	OIDCTokenURL = "https://id.cloud.ru/auth/system/openid/token"
 
 	// LoginClientID is evo's public client of the login (no secret; PKCE).
 	LoginClientID = "evo_cmcp"
 	// LoginScope is the one scope the login asks for.
 	LoginScope = "openid"
 
+	// LoginRoleName is the product role the login grants the service
+	// account on the project (roleIdentifier.roleName; the spec names it
+	// in its filters). Live acceptance as roleName is a hypothesis until
+	// the probe of B-5.
 	LoginRoleName = "platform.project.admin"
 	// LoginRoleDisplayName is how the console names LoginRoleName: the
 	// consent says it to the person, no request needed.
 	LoginRoleDisplayName = "Администратор проекта"
 
+	// LoginActionCreateAccount and LoginActionGrantRole are the actions
+	// of IAM evaluate asks about before any write: creating a service
+	// account and granting a role in the project. Their names are a
+	// hypothesis until the probe of B-5 (contract B-1: «уточняются первой
+	// пробой»).
 	LoginActionCreateAccount = "iam.serviceAccounts.create"
 	LoginActionGrantRole     = "iam.permissions.create"
 )

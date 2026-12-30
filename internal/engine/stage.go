@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -12,16 +13,25 @@ import (
 	"strings"
 	"time"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/vmstage"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/vmstage"
 )
 
+// InProgress ends a deploy whose bound (DeployOptions.Until, the budget of
+// an MCP call, D69) came while the cloud or the VM still worked: not a
+// failure. Phase is what goes on — "vm" (the VM is being created), "ssh"
+// (it does not answer SSH yet), a stage on the VM ("docker",
+// "compose-up"), which goes on without the call, or another step the bound
+// cut ("upload", "verify"); Detail is its state in evo's words, Output the
+// last line of a stage's log — the workload's words. The same deploy again
+// goes on from there.
 type InProgress struct {
 	Phase  string
 	Detail string
 	Output string
-	Note   string
+	// Note is why the phase may never end, when deploy knows one (D80).
+	Note string
 }
 
 func (p *InProgress) Error() string {
@@ -39,6 +49,10 @@ func (e *Engine) stages() vmstage.Runner {
 	return vmstage.Over(e.Deployer)
 }
 
+// bounded is ctx with the bound of the deploy as its deadline (D69): every
+// step under it — an SSH connect, an upload, a command, the floating IP —
+// ends with the bound, not only the waits that check it («1.7 — релиз» on
+// #769). Without a bound (the CLI) it is ctx.
 func (e *Engine) bounded(ctx context.Context) (context.Context, context.CancelFunc) {
 	if e.until.IsZero() {
 		return ctx, func() {}
@@ -142,6 +156,9 @@ func (e *Engine) runStage(ctx context.Context, name, input, script string, limit
 			return st, err
 		}
 		st.LogTail = terminalTail(st.LogTail)
+		// The last line of the stage's output is the workload's, not
+		// evo's: never a stage of evo ("==> …") nor a line it starts —
+		// named by its stage, in quotes (Астра #2275).
 		if l := lastLines(st.LogTail, 1); l != "" && l != shown {
 			e.Printer.StepDone(fmt.Sprintf("%s: %q", name, clipLine(l)))
 			shown = l
@@ -180,6 +197,10 @@ func (e *Engine) runStage(ctx context.Context, name, input, script string, limit
 	}
 }
 
+// terminalTail is the end of a stage's log as a terminal shows it: a line
+// rewritten with \r (a progress bar of docker pull) is its last state, a
+// long line is cut, and UTF-8 stays whole — what the stream of the session
+// gave before the stage (#566).
 func terminalTail(log string) string {
 	w := newTailWriter(composeTailLines)
 	_, _ = w.Write([]byte(log))

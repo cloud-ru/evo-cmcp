@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package httpretry
@@ -17,9 +18,13 @@ import (
 	"sync"
 	"unicode"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
+// RequestIDHeader is the header that names a request to Cloud.ru: evo
+// sends a new UUID in it with every request (withHeaders), and the error
+// of a call names it (FailedRequest), so support finds the request by it
+// (release plan 1.9). Most services answer an id of their own in it.
 const RequestIDHeader = "X-Request-Id"
 
 // NewRequestID is a random UUID, version 4: the X-Request-Id of a request
@@ -39,6 +44,12 @@ type operation struct {
 	ids map[string]string // by the method and the URL of a request
 }
 
+// Operation is ctx for one operation of a client that makes its request
+// anew for each attempt (minio, the client of S3): a request with the
+// method and the URL of one sent before it in ctx is its repeat and takes
+// its X-Request-Id, so the attempts of the operation share one, as the
+// attempts of Transport do (#1934). Another request — a page, the next
+// step — gets an id of its own.
 func Operation(ctx context.Context) context.Context {
 	return context.WithValue(ctx, operationKey{}, &operation{ids: map[string]string{}})
 }
@@ -144,6 +155,12 @@ func TraceRequests(ctx context.Context) context.Context {
 	return context.WithValue(ctx, traceKey{}, &trace{})
 }
 
+// FailedRequest is the request of the call of ctx (TraceRequests) its
+// error is about: the last write answered with status, or, with status 0,
+// not answered at all — else the last read so answered. A call whose
+// write is refused reads after it to say why, and that read may be
+// answered alike (POST 403, then GET 403: #1754): the error is the
+// write's.
 func FailedRequest(ctx context.Context, status int) (Failed, bool) {
 	t, ok := ctx.Value(traceKey{}).(*trace)
 	if !ok {
@@ -200,6 +217,17 @@ func traced(req *http.Request, resp *http.Response, err error) {
 	t.failed = append(t.failed, f)
 }
 
+// inRequest reports whether id echoes what req sent other than its own
+// X-Request-Id — a header, the query or the body: an answer that echoes a
+// key or a token of the request (a short opaque token has the form of an
+// id) names no request, and its value is a secret that must not reach the
+// text of an error (#1751). The secret of a key exchange is in the body
+// («Риск», conclusion 202). An echo is id within a value of the request,
+// or a value within id — the secret with a prefix or a suffix around it
+// («Риск», conclusion 249). Case does not tell them apart: a service that
+// echoes the value in another case echoes the same secret. traced asks of
+// the answer's request too: a renewed token is set on a clone of the
+// caller's request (renewing).
 func inRequest(req *http.Request, id string) bool {
 	id = strings.ToLower(id)
 	echoes := func(v string) bool {
@@ -247,6 +275,12 @@ func valueSeparator(r rune) bool {
 // form is small, an upload is not where a credential goes.
 const maxEchoBody = 64 << 10
 
+// inBody reports whether the body req sent may hold what has looks for:
+// read again (GetBody), as sent, form-decoded, or in a string of it as
+// JSON, decoded (an escape does not hide a value). A body that cannot be
+// read again whole — no GetBody, over maxEchoBody, a read that fails —
+// may hold it: an answered value not shown absent from the request is no
+// id (#1933).
 func inBody(req *http.Request, has func(string) bool) bool {
 	if req.GetBody == nil {
 		return req.Body != nil && req.Body != http.NoBody

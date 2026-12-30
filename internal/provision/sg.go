@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -30,6 +31,13 @@ func IsDefaultGroup(g *SecurityGroup, zoneName string) bool {
 	return n == "default_"+z || n == "ssh-access_"+z
 }
 
+// PickSecurityGroup picks the security group for a new VM among the zone's
+// groups: the zone's default group first (the API flag, then the name),
+// then the first by name
+// (case-insensitive); the only group of the project when none is in the
+// zone. The API order is not a choice: it put port 80 for 0.0.0.0/0 into
+// another service's group (QA r4 Q3), and a re-deploy after a reordering
+// would take a different group. -1 when nothing fits.
 func PickSecurityGroup(sgs []*SecurityGroup, zoneID, zoneName string) int {
 	best := -1
 	for i, g := range sgs {

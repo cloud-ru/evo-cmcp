@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -9,6 +10,9 @@ import (
 	"unicode/utf8"
 )
 
+// composeTailLines is how many of the last lines of docker compose up a
+// failure carries (release plan 1.6, #558): the error is there, the pull
+// progress before it is not.
 const composeTailLines = 20
 
 // tailLineMax bounds one kept line: a pull progress bar can be one line of
@@ -37,6 +41,8 @@ func (w *tailWriter) Write(p []byte) (int, error) {
 		w.push(string(w.part[:i]))
 		w.part = w.part[i+1:]
 	}
+	// A progress bar rewrites one line with \r and no \n for a whole pull:
+	// the unfinished line keeps its last part only (review of #566).
 	if len(w.part) > 2*tailLineMax {
 		w.part = []byte(lastBytes(string(w.part), tailLineMax))
 	}

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -11,11 +12,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/dbaas"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/dbaas"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 const kafkaHost = "https://kafka.api.cloud.ru"
@@ -37,6 +38,10 @@ func specMinStorage(spec map[string]any) any {
 	return spec["min_storage_gigs"]
 }
 
+// specStorage is the storage a DBaaS create asks for: the argument arg as
+// given, else the specification's minimum, else def. Storage below the
+// minimum is refused before the question (D35, W6): Cloud.ru refuses the
+// create after consent.
 func specStorage(args map[string]any, arg string, spec map[string]any, def int) (int, error) {
 	least := int(toF(specMinStorage(spec)))
 	storage := pgInt(args, arg, 0)
@@ -89,6 +94,14 @@ func findDbaasSpec(specs []map[string]any, specID string, cpu, ram int) map[stri
 	return nil
 }
 
+// dbaasZone is the availability zone of a Kafka/Redis specifications
+// request. The API requires availability_zone_id although the specification
+// marks it optional, and the configured region is often empty (evo
+// configure without --region: cloud-e2e readonly #23 got API_ERROR from
+// kafka_specs and redis_specs). Order: the 'zone' argument (name or UUID),
+// the configured region, else the default zone of a DBaaS create
+// (engine.DefaultZoneFirst, ZoneDBaaS; else the first listed). Returns the zone UUID and what to show for it: the
+// name when known.
 func dbaasZone(ctx context.Context, eng *engine.Engine, ref string) (id, shown string, err error) {
 	if ref == "" && eng.Config.Region != "" {
 		ref = eng.Config.Region
@@ -125,6 +138,12 @@ func dbaasZone(ctx context.Context, eng *engine.Engine, ref string) (id, shown s
 	return zones[0].ID, zones[0].Name, nil
 }
 
+// everyZoneClosed refuses a DBaaS call that chooses its zone itself when
+// the list marks every zone closed (enabled=false): a closed zone takes no
+// new resource, so it is no default («Риск», conclusion 269). One point
+// for the reads of the specifications (dbaasZone) and the creates
+// (pickDBaaSSubnet): USAGE before any question (Astra #2112); nil when a
+// zone is open or the list is empty.
 func everyZoneClosed(zones []*provision.AvailabilityZone) error {
 	if len(zones) == 0 {
 		return nil
@@ -139,6 +158,9 @@ func everyZoneClosed(zones []*provision.AvailabilityZone) error {
 		i18n.T("Pass 'zone' once a zone takes new resources: list_zones (evo vm zones) shows them.", "Передайте 'zone', когда зона снова примет новые ресурсы: их показывает list_zones (evo vm zones)."))
 }
 
+// subnetMissingError is "no subnet of the project in this zone". The plan
+// answers it with missing=subnet_id so the CLI words the hint with
+// --subnet-id (G130-27); CLIError.Details are not used.
 type subnetMissingError struct{ error }
 
 func (e *subnetMissingError) Unwrap() error { return e.error }
@@ -167,6 +189,9 @@ func dbaasSubnet(ctx context.Context, eng *engine.Engine, subnetArg string) (sub
 	if err != nil {
 		return "", "", "", "", err
 	}
+	// A cluster in a zone closed for new resources never comes up and, for
+	// PostgreSQL, ends FAILED, which the API does not delete (register
+	// DB-21, OPS-10; final audit, N-06).
 	if cerr := provision.ClosedZoneError(zones, zoneID); cerr != nil {
 		return "", "", "", "", cerr
 	}
@@ -198,6 +223,8 @@ func pickDBaaSSubnet(ctx context.Context, eng *engine.Engine, subnetArg string, 
 			}
 		}
 		if picked == nil && len(subs) > 0 {
+			// D54: the project's subnets were read and this is not one of
+			// them — the create would fail after the question.
 			ids := make([]string, len(subs))
 			for i, sn := range subs {
 				ids[i] = sn.ID
@@ -377,6 +404,8 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 	versionID := stringArg(args, "version_id")
 	vers, e := cli.ListVersions(ctx, kafkaQuery())
 	if versionID != "" {
+		// D54: an id the list has not is refused before the question; a
+		// list not read decides nothing.
 		if e == nil {
 			if err := notInCatalogue(i18n.T("Kafka version", "версии Kafka"), versionID, listed(vers, "id"), "kafka_versions"); err != nil {
 				return nil, err
@@ -406,7 +435,7 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 	spec := findDbaasSpec(specs, specArg, cpu, ram)
 	if spec == nil {
 		menu, trunc := compactSpecs(specs, specMenuCap)
-		out := map[string]any{"resolved_version_id": versionID, "availability_zone": zone, "available_specifications": menu}
+		out := map[string]any{"resolved_version_id": versionID, "zone_id": zoneID, "availability_zone": zone, "available_specifications": menu}
 		if trunc > 0 {
 			out["specifications_truncated"] = trunc
 		}
@@ -429,6 +458,9 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 		"cpu": spec["cpu"], "memory_gb": spec["memory"], "storage_gib": storage, "brokers": brokers, "subnet_id": subnetID,
 		"availability_zone": zone, "ui_enabled": boolArg(args, "ui_enabled", false),
 		"cruise_control_enabled": false, "cruise_control_rebalance_auto_enabled": false,
+		// evo sends no controller_spec: by the spec of 10.11 every host is
+		// then a broker and a controller, and the mode cannot be changed
+		// after the creation — the preview names it (axis 4).
 		"controllers": "combined"}
 	if versionName != "" {
 		willCreate["version_name"] = versionName
@@ -448,7 +480,7 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 	if brokersNote != "" {
 		out["warning"] = brokersNote
 	}
-	return &Plan{Preview: out, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), createRequest: zoneID, Preview: out, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{
 			"name": name, "project_id": cli.ProjectID(), "version_id": versionID,
 			"specification_id": specID, "subnet_id": subnetID, "storage_gib": storage, "brokers": brokers,
@@ -487,6 +519,14 @@ func dbaasVersionName(vers []map[string]any, id string) string {
 	return ""
 }
 
+// kafkaBrokers is the broker count of kafka_create: the argument, else the
+// specification's min_brokers. The specification describes min_brokers and
+// max_brokers (openapi-kafka.yaml), but the live API lists specifications
+// without them, so the default was a silent 1 (release audit, L-33). One
+// broker is a working cluster (the audit's live run created one), with no
+// replication: without the argument the answer says so. The bounds are
+// checked when the specification has them. note is "" when nothing needs
+// saying.
 func kafkaBrokers(arg int, spec map[string]any) (brokers int, note string, err error) {
 	minB, maxB := int(toF(spec["min_brokers"])), int(toF(spec["max_brokers"]))
 	brokers = arg
@@ -523,6 +563,8 @@ func (s *Registry) planKafkaDelete(ctx context.Context, args map[string]any) (*P
 			op, err := cli.DeleteCluster(ctx, id)
 			if err != nil {
 				if msg := i18n.Tf("delete cluster: %v", "удаление кластера: %v", err); strings.Contains(msg, "API 500") {
+					// Cloud.ru answers 500 to the delete of a cluster still being
+					// created (register DB-17) and of a FAILED one (G13-19).
 					return errResult(clierrors.New(clierrors.CodeAPIError, msg, i18n.T(
 						"Cloud.ru refuses to delete a cluster still being created or in FAILED. Still being created (DEPLOYING): wait until kafka_get shows it READY, then call kafka_delete again. In FAILED: ",
 						"Cloud.ru не удаляет кластер, который ещё создаётся или в FAILED. Ещё создаётся (DEPLOYING): дождитесь READY в kafka_get и повторите kafka_delete. В FAILED: ")+engine.FailedDeleteNote(id))), true

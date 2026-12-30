@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package sgrules opens a deployment's ports in its security group and
@@ -25,11 +26,12 @@ import (
 	"strings"
 	"time"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // PortKey is how ports are recorded in state: "80/tcp", "53/udp".
@@ -114,6 +116,13 @@ type GroupOnlyPort struct {
 	Groups []string `json:"groups"`
 }
 
+// GroupsOnly names the security groups that alone let proto/port in, when
+// Coverage counts the port as open and no rule lets it in from an address:
+// each rule that covers it has another group as its source, so only the
+// interfaces of those groups get through — not cidr. nil when a rule with
+// an address source (or none named) covers the port, or none covers it.
+// Coverage is not changed by it: no second rule is made for such a port
+// (owner's decision 12.11, variant «б») — what is said about it is.
 func GroupsOnly(rules []*provision.SGRule, proto string, port int, cidr string) []string {
 	match := classifyPort(rules, proto, port, cidr)
 	if match.action != groupOnly {
@@ -170,6 +179,15 @@ func groupNames(rules []*provision.SGRule) []string {
 // inactive rule states: such a rule does not (or soon will not) open a port.
 var inactive = map[string]bool{"deleting": true, "error": true, "error_creating": true, "error_deleting": true}
 
+// Coverage reports whether a rule of rules already lets proto/port in from
+// cidr, and whether it does so wider than asked (a range around the port,
+// any protocol, a wider source) — one answer for deploy (Open) and
+// open_ports, before the question and after it (D52, FB15-16). A rule
+// counts when it is an active ingress rule of the protocol or of any,
+// its range holds the port, and its source prefix holds cidr. A rule whose
+// answer names no source prefix counts as before D52: what the API sends
+// for «from anywhere» is not verified live, and a second rule for every
+// port of every deploy would cost more than the gap (no field — as before).
 func Coverage(rules []*provision.SGRule, proto string, port int, cidr string) (covered, wider bool) {
 	want, err := netip.ParsePrefix(cidr)
 	if err != nil {
@@ -293,6 +311,8 @@ func Open(ctx context.Context, cloud provision.CloudAPI, projectID, sgID string,
 	}
 	openedHere := map[string]bool{}
 
+	// errored: the create failed without a refusal (lost answer, 5xx): the
+	// rule may exist, and is adopted if the listing shows it (QA r3 R6).
 	type pending struct {
 		key, desc string
 		errored   bool
@@ -504,10 +524,11 @@ func neededBy(sf *state.File, record *state.DeploymentRecord, sgID, key string) 
 
 // Planned is one rule destroy will handle, for the preview.
 type Planned struct {
-	Rule     state.SGRule
-	KeptFor  string // ID of the deployment that still needs it; empty: delete
-	RecordID string // the deployment the rule belongs to; "" for one found by its label
-	VMID     string // the VM of the label of a rule found by it (FindLabeled)
+	Rule        state.SGRule
+	KeptFor     string // ID of the deployment that still needs it
+	ManualCheck string // an incomplete receipt cannot authorize deletion
+	RecordID    string // the deployment the rule belongs to; "" for one found by its label
+	VMID        string // the VM of the label of a rule found by it (FindLabeled)
 }
 
 // Plan lists what Close would do with the rules of the given deployments.
@@ -520,7 +541,9 @@ func Plan(sf *state.File, recIDs ...string) []Planned {
 		}
 		for _, r := range rec.OpenedRules {
 			p := Planned{Rule: r, RecordID: id}
-			if other := neededBy(sf, rec, r.SecurityGroupID, r.Port); other != nil {
+			if !hasRuleIDs(r.ID, r.SecurityGroupID) {
+				p.ManualCheck = manualRuleCheck()
+			} else if other := neededBy(sf, rec, r.SecurityGroupID, r.Port); other != nil {
 				p.KeptFor = other.ID
 			}
 			out = append(out, p)
@@ -626,6 +649,36 @@ func deleteOwnedRule(ctx context.Context, cloud provision.CloudAPI, r state.SGRu
 	return clerrors.New(clerrors.CodeAPIError, i18n.T("The rule is still present after the delete request.", "После запроса удаления правило ещё есть в группе."), "")
 }
 
+func hasRuleIDs(ruleID, groupID string) bool {
+	return ruleID != "" && groupID != ""
+}
+
+func manualRuleCheck() string {
+	return i18n.T("Missing rule or security group ID. Check the original project in the Cloud.ru console. Delete the rule manually only if it belongs to this deployment and no other VM needs it.",
+		"Нет ID правила или группы безопасности. Проверьте правило в исходном проекте в консоли Cloud.ru. Удалите его вручную, только если оно принадлежит этому развёртыванию и не нужно другим ВМ.")
+}
+
+// NeedsManualCheck reports whether retrying alone cannot finish cleanup.
+func (r CloseResult) NeedsManualCheck() bool {
+	return slices.ContainsFunc(r.FailedDetails, func(f FailedRule) bool {
+		return !hasRuleIDs(f.RuleID, f.SecurityGroupID)
+	})
+}
+
+// CleanupHint keeps the retry instructions for other resources separate
+// from rules that will still need a manual check after any retry.
+func (r CloseResult) CleanupHint(retry string, otherPending bool) string {
+	if !r.NeedsManualCheck() {
+		return retry
+	}
+	if !otherPending && !slices.ContainsFunc(r.FailedDetails, func(f FailedRule) bool {
+		return hasRuleIDs(f.RuleID, f.SecurityGroupID)
+	}) {
+		return manualRuleCheck()
+	}
+	return manualRuleCheck() + i18n.T(" A retry can only help with other cleanup. ", " Повтор поможет только с остальной уборкой. ") + retry
+}
+
 // RuleRetryHint explains where the operation can be safely continued.
 func RuleRetryHint() string {
 	return i18n.T("Run 'evo destroy' again in the same directory to check the saved rule IDs.", "Повторите 'evo destroy' в том же каталоге, чтобы проверить сохранённые ID правил.")
@@ -655,9 +708,8 @@ func Close(ctx context.Context, cloud provision.CloudAPI, sf *state.File, recID,
 	var left []state.SGRule
 	for _, r := range rules {
 		label := Label(r.Port)
-		if r.ID == "" || r.SecurityGroupID == "" {
-			// An incomplete legacy receipt cannot identify a rule to delete.
-			r.DeleteError = i18n.T("no rule or group ID in state", "в записи нет ID правила или группы")
+		if !hasRuleIDs(r.ID, r.SecurityGroupID) {
+			r.DeleteError = manualRuleCheck()
 			left = append(left, r)
 			res.addFailure(label, r)
 			continue
@@ -697,8 +749,27 @@ func Close(ctx context.Context, cloud provision.CloudAPI, sf *state.File, recID,
 		res.addFailure(label, r)
 	}
 	rec.OpenedRules = left
-	rec.UpdatedAt = time.Now()
+	rec.UpdatedAt = clock.Now()
 	return res
+}
+
+// HasCompleteRule reports whether any receipt still permits an exact rule lookup.
+func HasCompleteRule(rules []state.SGRule) bool {
+	return slices.ContainsFunc(rules, func(r state.SGRule) bool {
+		return hasRuleIDs(r.ID, r.SecurityGroupID)
+	})
+}
+
+// FinishRuleScan keeps the scan scope through exact rule readback. A missing
+// ID cannot be recovered by scanning, but its receipt still needs the project.
+func FinishRuleScan(rec *state.DeploymentRecord) {
+	if rec == nil || rec.PendingRuleScan == nil || HasCompleteRule(rec.OpenedRules) {
+		return
+	}
+	if rec.ProjectID == "" {
+		rec.CleanupProjectID = rec.PendingRuleScan.ProjectID
+	}
+	rec.PendingRuleScan = nil
 }
 
 // Pending returns the IDs of deployments already destroyed whose rules are
@@ -726,5 +797,5 @@ func Retire(sf *state.File, recID string) {
 		return
 	}
 	rec.Status = "destroyed"
-	rec.UpdatedAt = time.Now()
+	rec.UpdatedAt = clock.Now()
 }

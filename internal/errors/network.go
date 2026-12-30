@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package errors
@@ -14,7 +15,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // ProxyFunc is the proxy http.DefaultTransport picks for a request
@@ -72,6 +73,9 @@ func NetworkHint(err error, fallback string) string {
 		return i18n.Tf("The name %s did not resolve: check the network and DNS. A network that reaches the internet only through a proxy needs HTTPS_PROXY.",
 			"Имя %s не найдено в DNS: проверьте сеть и DNS. Если в интернет можно выйти только через прокси, задайте его в HTTPS_PROXY.", SanitizeCloudBody(dns.Name))
 	}
+	// The client's own timeout: the connection was made or tried, and the
+	// service did not answer in time. The network may be fine; «check your
+	// network connection» sent the person to the wrong place (Grok rc.1).
 	var timeout net.Error
 	if stderrors.Is(err, context.DeadlineExceeded) || stderrors.As(err, &timeout) && timeout.Timeout() {
 		if host == "" {
@@ -139,6 +143,8 @@ func transportCause(err error) string {
 	return err.Error()
 }
 
+// RouteNotFoundHint is the hint of a 404 the service did not write (D63):
+// the address evo called is not served, and the resource was not checked.
 func RouteNotFoundHint() string {
 	return i18n.T("Cloud.ru does not serve the address evo called: the API may have moved — update evo, and check the base URL if the configuration overrides it. The resource was not checked: find it in the list before relying on it being gone.",
 		"Cloud.ru не обслуживает адрес, по которому обратился evo: API мог переехать — обновите evo и проверьте базовый адрес, если он задан в настройках. Ресурс не проверен: найдите его в списке, прежде чем считать его удалённым.")

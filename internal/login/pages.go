@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package login
@@ -12,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/product"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/product"
 )
 
 // The pages of the loopback (the design V3 of 11.11, the designers'
@@ -38,8 +39,13 @@ type page struct {
 type head struct {
 	Lang, Title, Heading, Product string
 	Rules                         template.CSS
-	User                          string
-	Until                         string
+	// User is the e-mail or the user name of the person signed in, in the
+	// header; "" before the sign-in and when the ID token names neither
+	// (sub is not shown, plan 1.8, B-3).
+	User string
+	// Until is, on the consent, until when the page works (after the wait
+	// the loopback is closed, B-5); it stands by User.
+	Until string
 }
 
 func newHead(title string) head {
@@ -69,6 +75,10 @@ func writePage(w http.ResponseWriter, code int, p page) {
 	_ = pages.ExecuteTemplate(w, p.name, p.data)
 }
 
+// part is a piece of a line of the plan or of the result. Both kinds are
+// plain strings that html/template escapes: a name that came from the
+// cloud is never markup; Bold is set in bold by the template («Риск»,
+// conclusion 100.5).
 type part struct {
 	Text string
 	Bold bool
@@ -126,10 +136,15 @@ func cut(text string, marks ...string) []string {
 type hint struct{ ID, Text, AltText string }
 
 type consentProject struct {
+	// Source says where a preselected project came from (R-48).
 	HTMLID, ID, Name, OrgName, Source string
 	Allowed, Checked                  bool
 }
 
+// consentOrg is a group of the list of projects: one list, grouped by the
+// organization, so the organization shown is always the chosen project's
+// (B-5, the owner's decision of 06.11: two lists without a script could
+// show one organization and grant a project of another, R-47).
 type consentOrg struct {
 	Name     string
 	Projects []consentProject
@@ -165,7 +180,9 @@ type consentData struct {
 	Picked                                  bool
 	Orgs                                    []consentOrg
 	Projects                                []consentProject
-	FieldError, FieldWarning                string
+	// FieldError: the project picked beforehand is not chosen, for want of
+	// the right; FieldWarning: the right is not confirmed (U-9, R-49).
+	FieldError, FieldWarning string
 
 	ForLegend, ForMe, ForMeNote, ForAgent, ForAgentNote, For string
 	AgentWarnTitle, AgentWarnText                            string
@@ -194,6 +211,8 @@ type consentData struct {
 	SecretHint                hint
 }
 
+// user is the person as the pages name them: the e-mail or the user name
+// of the ID token; with neither, none — sub is not shown (plan 1.8, B-3).
 func (s *session) user() string {
 	if s.who.Login == s.who.Sub {
 		return ""
@@ -219,6 +238,8 @@ func consentPage(s *session) page {
 	copy(d.PlanAccount[:], cut(tPlanAccount(mark(0), mark(1)), mark(0), mark(1)))
 	copy(d.PlanKey[:], cut(tPlanKey(mark(0)), mark(0)))
 	copy(d.PlanRole[:], cut(tPlanRole(mark(0), mark(1)), mark(0), mark(1)))
+	// «Мне» unless --for agent: a key for an agent is only an explicit
+	// choice (the owner's decision of 06.11, R-47).
 	if s.choice.For == ForAgent {
 		d.For = string(ForAgent)
 	}
@@ -231,6 +252,10 @@ func consentPage(s *session) page {
 	if pre < 0 && s.choice.Preselect != "" && s.preselectDenied() {
 		d.FieldError = projectNoRight(s.choice.PreselectEnv)
 	}
+	// Picked beforehand: the project of the profile or the variable, the
+	// one --project leaves, or the only one to choose; otherwise none — the
+	// person picks it («Риск», conclusion 34.3: no first project by
+	// default when the folded list hides the others).
 	checked, allowed := false, 0
 	for _, p := range s.projects {
 		if p.Allowed {
@@ -485,6 +510,8 @@ func (s *session) otherProfile(pre int) (line, id string) {
 	return "", ""
 }
 
+// shown is the CSS that names a chosen project in the caption of the list
+// and in the plan (R-48, R-71): by :has, wherever the choice stands.
 func shown(id string) string {
 	return ".cbody:has(#" + id + ":checked) .s-" + id + " { display: inline; }\n"
 }
@@ -559,6 +586,13 @@ func cancelledPage() page {
 		Status: tCancelledTitle(), Text: tCancelled()}}
 }
 
+// errorPage names the error as the terminal does, with its reason, code
+// and step; the hint with its command stays the terminal's and JSON's, but
+// for the way to delete what a rollback left. Never a secret: the errors
+// of the login carry none. The heading follows the step (№ 182, «Риск»,
+// conclusion 57): before any write the sign-in or the choice failed and
+// nothing was made; a write step, or none named, keeps «could not grant» —
+// the unknown is not told as safe.
 func errorPage(err error) page {
 	status, note, step := tNotComplete(), "", ""
 	var ce *clierrors.CLIError
@@ -570,6 +604,9 @@ func errorPage(err error) page {
 		case stepChoice, stepEvaluate:
 			status, note = tNotGranted(), tNothingMade()
 		default:
+			// After a rollback: what is left and where to delete it, or
+			// that nothing is (№ 24, «Риск», conclusion 58); without one,
+			// nothing is said — it is not known.
 			if left, ok := ce.Details["left"].([]string); ok {
 				note = tNothingLeft()
 				if len(left) > 0 {

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -7,13 +8,36 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
+// namedProject is the handler of a tool whose preview names the project
+// the write lands in: a write in the wrong project is the costliest
+// mistake of a change, and the project comes from the profile, the
+// directory, the key or the resource, not from the call (release plan 1.6,
+// «Превью create называет проект», coverage-1.5.md П6; release plan 1.9,
+// «Превью называет проект записи»). One point for every such tool, not a
+// line in each handler.
+//
+// A call whose request carries the project (a create of Decl.Created) names
+// the call's: the project_id argument, else the configuration's. A preview
+// that names it already (engine.CreatePreview: project_id with
+// project_from) is left as it is. Where the project comes from
+// (project_from) waits for the human lines of the CLI (release plan 1.6,
+// «Линия CLI»): the human preview does not show it yet (humanUnnamed, С2).
+//
+// A call that addresses a resource by id and sends no project of its own
+// (idArg.target: a delete, a change, a create inside a parent) writes
+// where the resource is, and a key of the organization reaches a resource
+// of any project: its preview names the project of the resource, read
+// before the question (ownerKind.project), with a note when that is not
+// the call's project. Where the project cannot be read, the preview says
+// so and names none — never the call's project for a resource that may be
+// another's.
 func (r *Registry) namedProject(t Tool, next Handler) Handler {
-	targets := targetArgs(t.Name)
+	targets := t.Decl.targetArgs()
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		text, isErr := next(ctx, args)
 		var m map[string]any
@@ -105,11 +129,16 @@ func (r *Registry) targetProject(ctx context.Context, t Tool, a idArg, id string
 	case project == "":
 		return "", i18n.Tf("not determined: the call's project does not hold %s %s, and its API names no project; the change goes to the project of that resource. Confirm only if you know whose resource it is; if the task names no project, ask the person",
 			"не определён: ресурса «%s» %s нет в проекте вызова, а его API проект не называет; изменение уйдёт в проект этого ресурса. Подтверждайте, только если знаете, чей это ресурс; если проект не назван в задаче — спросите человека", a.kind.what, id)
-	case !sameCallProject(ctx, project, r.callProject(args)):
-		return project, i18n.Tf("%s %s is in another project, not the call's; the change goes there. Confirm only if that is the project you mean; if the task names no project, ask the person",
-			"ресурс «%s» %s — в другом проекте, не в проекте вызова; изменение уйдёт туда. Подтверждайте, только если это нужный проект; если проект не назван в задаче — спросите человека", a.kind.what, id)
 	}
-	return project, ""
+	return project, r.otherProjectNote(ctx, a.kind, id, project, args)
+}
+
+func (r *Registry) otherProjectNote(ctx context.Context, kind *ownerKind, id, project string, args map[string]any) string {
+	if sameCallProject(ctx, project, r.callProject(args)) {
+		return ""
+	}
+	return i18n.Tf("%s %s is in another project, not the call's; the change goes there. Confirm only if that is the project you mean; if the task names no project, ask the person",
+		"ресурс «%s» %s — в другом проекте, не в проекте вызова; изменение уйдёт туда. Подтверждайте, только если это нужный проект; если проект не назван в задаче — спросите человека", kind.what, id)
 }
 
 // namesProject: the answer names a project at some depth (project_id or

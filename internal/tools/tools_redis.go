@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -11,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/dbaas"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/dbaas"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 const redisHost = "https://redis.api.cloud.ru"
@@ -141,6 +142,8 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 	if err := checkPositiveIntArgs(args, "cpu", "ram", "shards", "storage_gb"); err != nil {
 		return nil, err
 	}
+	// The shape first, before the cloud: type=FOO and shards=20 went through
+	// to the preview (release audit, L-35).
 	rtype, shards, replicas, err := redisShape(args)
 	if err != nil {
 		return answered(usageResult(err), true), nil
@@ -160,6 +163,8 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 	versionID := stringArg(args, "version_id")
 	vers, e := cli.ListVersions(ctx, url.Values{})
 	if versionID != "" {
+		// D54: an id the list has not is refused before the question; a
+		// list not read decides nothing.
 		if e == nil {
 			if err := notInCatalogue(i18n.T("Redis version", "версии Redis"), versionID, listed(vers, "id"), "redis_versions"); err != nil {
 				return nil, err
@@ -189,7 +194,7 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 	spec := findDbaasSpec(specs, specArg, cpu, ram)
 	if spec == nil {
 		menu, trunc := compactSpecs(specs, specMenuCap)
-		out := map[string]any{"resolved_version_id": versionID, "availability_zone": zone, "available_specifications": menu}
+		out := map[string]any{"resolved_version_id": versionID, "zone_id": zoneID, "availability_zone": zone, "available_specifications": menu}
 		if trunc > 0 {
 			out["specifications_truncated"] = trunc
 		}
@@ -237,7 +242,7 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 	if warn != "" {
 		out["warning"] = warn
 	}
-	return &Plan{Preview: out, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), createRequest: zoneID, Preview: out, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{
 			"name": name, "project_id": cli.ProjectID(), "version_id": versionID,
 			"specification_id": specID, "storage_gb": storage, "shards": shards, "replicas": redisAPIReplicas(rtype, replicas), "type": rtype,
@@ -267,6 +272,13 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 	}}, nil
 }
 
+// redisAPIReplicas is the create request's replicas of a cluster whose
+// shard has replicas replicas without the master. The API counts them so
+// for MASTER_REPLICA (2 makes a master and two replicas), but for
+// STANDALONE it takes the hosts of a shard: 0 and no field are 400
+// «replicas must be positive», 1 makes the one host (G140-6, register
+// DB-3; cloud-e2e redis standalone probe, 1 of 1). evo sent 0, and no
+// STANDALONE cluster could be made through it.
 func redisAPIReplicas(rtype string, replicas int) int {
 	if rtype == redisStandalone {
 		return replicas + 1
@@ -280,6 +292,15 @@ const (
 	redisStandalone    = "STANDALONE"
 )
 
+// redisShape checks type, shards and replicas of redis_create. replicas is
+// what the create request takes: the replicas of a shard WITHOUT the master.
+// evo raised it to 3 for MASTER_REPLICA, and the API refused every cluster:
+// "replicas per shard must be in range [3:3], requested - 4"; replicas=1 is
+// "requested - 2", replicas=2 is created — and that cluster reads back from
+// GET with replicas: 3, the hosts of a shard (release audit, L-34). The docs
+// (Redis, «Создание кластера») make Master/Replica a master and two
+// replicas, so MASTER_REPLICA takes replicas=2, the default; STANDALONE has
+// no replicas. Shards: the API's range [1,8].
 func redisShape(args map[string]any) (rtype string, shards, replicas int, err error) {
 	rtype = strings.ToUpper(stringArg(args, "type"))
 	if rtype == "" {

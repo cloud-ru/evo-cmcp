@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -9,17 +10,20 @@ import (
 	"sort"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/journal"
-	"github.com/cloud-ru/evo-cmcp/internal/secretsent"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/journal"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
-func outer(name string, schema map[string]any, h Handler) Handler {
-	return journaled(name, schema, checkedArgs(name, schema, func(ctx context.Context, args map[string]any) (string, bool) {
+// outer is the outermost layer of a tool's handler, in New and in Wrap
+// alike: the session journal over the check of the arguments, so a call
+// the check refuses is recorded too (D46).
+func outer(t Tool, h Handler) Handler {
+	return journaled(t.Name, t.InputSchema, checkedArgs(t, func(ctx context.Context, args map[string]any) (string, bool) {
 		ctx = secretsent.Watch(httpretry.TraceRequests(ctx))
 		text, isErr := h(ctx, args)
-		text = secretWriteAnswer(ctx, name, args, text, isErr)
+		text = secretWriteAnswer(ctx, t.Name, args, text, isErr)
 		if isErr {
 			text = withRequestID(ctx, text)
 		}
@@ -29,6 +33,11 @@ func outer(name string, schema map[string]any, h Handler) Handler {
 
 type journalDepthKey struct{}
 
+// journaled records each call of the tool in the session journal (D46):
+// the names of the arguments its schema declares, consent, the reason of
+// an error, the duration and the size of the answer — no value and no
+// text of the answer. A call the tool makes through the registry (a step
+// of a stack) is a record one level deeper.
 func journaled(name string, schema map[string]any, next Handler) Handler {
 	props, _ := schema["properties"].(map[string]any)
 	return func(ctx context.Context, args map[string]any) (string, bool) {
@@ -56,6 +65,9 @@ func journaled(name string, schema map[string]any, next Handler) Handler {
 				rec.Reason = journalReason(ans.Reason)
 			}
 		}
+		// An engine command (evo deploy, evo destroy) asks at the engine's
+		// gate, and its call carries no confirmed: the consent and the
+		// dry run are the Caller's (FB140-1).
 		if c := liveCaller(ctx); c != nil && depth == 0 {
 			rec.Confirmed = rec.Confirmed || c.consented()
 			rec.Preview = rec.Preview || c.DryRun

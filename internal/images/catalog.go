@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package images
@@ -12,10 +13,10 @@ import (
 	"sort"
 	"strings"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // Cloud is the part of the compute API the catalogue reads.
@@ -40,7 +41,13 @@ type Filter struct {
 	// ZoneID keeps the images ready in that zone (present there, with
 	// All).
 	ZoneID string
-	All    bool
+	// All shows the catalogue images ready in no zone and those the
+	// project cannot use (NotInProject) too. They are hidden by default:
+	// the shared catalogue carries test and broken images, and images a
+	// VM of the project cannot be created from (BACKLOG [images]). The
+	// project's own images are always shown: one being built is what its
+	// owner looks for.
+	All bool
 	// Shared leaves the project's own images out: the shared catalogue
 	// only, public and marketplace (evo marketplace list). The project's
 	// list is not read at all.
@@ -651,6 +658,8 @@ func (c Catalog) byID(ctx context.Context, id string) (*provision.ImageDetail, e
 	d, err := c.Cloud.GetImage(ctx, id)
 	if err != nil {
 		var ce *clierrors.CLIError
+		// The compute adapter answers a 404 on an image with NOT_FOUND
+		// (VM_NOT_FOUND before QA-10; a fake may still say so).
 		if stderrors.As(err, &ce) && (ce.Code == clierrors.CodeNotFound || ce.Code == clierrors.CodeVMNotFound) {
 			return nil, notFound(id)
 		}

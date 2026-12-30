@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package s3 is a client for Cloud.ru Object Storage (S3-compatible, SigV4),
@@ -27,13 +28,13 @@ import (
 	"syscall"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/s3utils"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 const maxS3ErrorBody = 64 << 10
@@ -829,6 +830,13 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64)
 	return data, nil
 }
 
+// CheckBucketName refuses a name of an existing bucket that S3 cannot take
+// ("../x", "a/b") — by the client's own rule (s3utils.CheckValidBucketName),
+// which minio applies to every call anyway: USAGE in the language of the
+// CLI, before the preview and the request. minio's English text reached
+// the person, and minio-go 7.4 added a check of path-shaped names (CI of
+// Dependabot #166). The stricter rule of a new bucket is bucketName in
+// internal/tools.
 func CheckBucketName(bucket string) error {
 	if s3utils.CheckValidBucketName(bucket) == nil {
 		return nil
@@ -846,6 +854,9 @@ func IsMissingBucket(err error) bool {
 	return errors.As(err, &resp) && resp.StatusCode == http.StatusNotFound && resp.Code == "NoSuchBucket"
 }
 
+// notFound gives a missing bucket or object its code: NOT_FOUND (exit 4),
+// not API_ERROR (release audit, L-15: s3_get of a missing object was rc 5).
+// Any other error is returned as it is.
 func notFound(err error, bucket, key string) error {
 	if httpretry.RouteNotFound(err) {
 		return err
@@ -898,6 +909,13 @@ func AccessDenied(err error) bool {
 	return errors.As(err, &resp) && (resp.Code == "AccessDenied" || resp.StatusCode == http.StatusForbidden)
 }
 
+// MakeBucket creates a bucket. region defaults to the client's configured
+// region. existed tells a bucket S3 refused to create because the caller
+// has it already: not an error, and not a bucket this call made. The
+// bucket is the caller's only when S3 says so (BucketAlreadyOwnedByYou)
+// or the caller's own list holds it: a HEAD answers for a bucket of
+// another account with public read as well, so it does not tell
+// («Риск», conclusion 130).
 func (c *Client) MakeBucket(ctx context.Context, bucket, region string) (existed bool, err error) {
 	ctx = httpretry.Operation(ctx)
 	if region == "" {

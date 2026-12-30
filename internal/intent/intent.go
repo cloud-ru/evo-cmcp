@@ -1,6 +1,20 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package intent keeps what evo is about to change in the cloud, from the
+// consent until the cloud answers: a process killed in between (kill -9,
+// a closed terminal, a crashed agent) leaves the intent, and the next run
+// names it — the resource may exist and be billed with no record of it
+// (release plan 1.8, (и); «Риск», conclusion 46; R-59, cloud-e2e 181).
+//
+// The receipt is a file in the data directory next to state.json:
+// <data dir>/intents/<id>.json, 0600, written whole (temp file and
+// rename). It holds no secret and no value of an argument but the name of
+// the resource, the project and the zone: the names of the arguments, the
+// tool, the surface, the pid and the key the call was sent with (its
+// account and its masked Key ID, as a deployment record keeps them). A
+// sibling <id>.lock identifies the active writer across processes.
 package intent
 
 import (
@@ -24,19 +38,37 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+// DefiniteRefusal tells an HTTP status of the API's answer that says the
+// request was not carried out: a 4xx other than 408 — a request that timed
+// out on the way may have been taken. The one rule of it, for the record
+// of a call (OutcomeUnknown) and for a call that re-reads the resource
+// after an error (the interim delta audit of 1.9; «Риск», conclusion 176,
+// У5).
 func DefiniteRefusal(status int) bool {
 	return status >= 400 && status < 500 && status != http.StatusRequestTimeout
 }
 
+// OutcomeUnknown tells a failed write whose outcome the cloud did not
+// say, so its intent stays: the call was cut (INTERRUPTED), did not reach
+// the cloud's answer (API_UNREACHABLE: a transport break after the request
+// may have gone), failed in the API (API_ERROR: a 5xx may follow a done
+// write) or without a code. A refusal with a code (USAGE, NOT_FOUND,
+// AUTH_*, API_RATE_LIMITED…) says it, and so does an answer with a status
+// that is a definite refusal (DefiniteRefusal), when the caller knows it;
+// a 408 leaves it unknown whatever the reason. status is
+// the HTTP status of the answer, 0 when unknown — a tool's answer gives its
+// reason only, and 4xx and 5xx do not part in it. One rule for the tools
+// and for evo login («Риск», conclusion 46, condition 1; audit Fable 1.8,
+// FB180-3).
 func OutcomeUnknown(reason string, status int) bool {
 	if DefiniteRefusal(status) {
 		return false
@@ -57,12 +89,30 @@ type Intent struct {
 	Tool string   `json:"tool"`
 	Args []string `json:"args,omitempty"`
 	Name string   `json:"name,omitempty"`
+	// External operations match on module, operation, project and target.
+	// ExternalCanon contains only the sanitized projection supplied by the gate.
+	External      bool            `json:"external,omitempty"`
+	Module        string          `json:"module,omitempty"`
+	Version       string          `json:"version,omitempty"`
+	Operation     string          `json:"operation,omitempty"`
+	TargetID      string          `json:"target_id,omitempty"`
+	TokenSource   string          `json:"token_source,omitempty"`
+	ExternalCanon json.RawMessage `json:"canon,omitempty"`
 	// Target is the resource a call on an existing one names, as
 	// «argument=id» (vm_id=…): a delete, a resize. Not a secret.
-	Target    string   `json:"target,omitempty"`
-	Parties   []string `json:"parties,omitempty"`
-	ProjectID string   `json:"project_id,omitempty"`
-	Zone      string   `json:"zone,omitempty"`
+	Target string `json:"target,omitempty"`
+	// Parties are the other resources the change acts on that the call
+	// named by a name or an address, as evo resolved them before the
+	// call went out («argument=id», sorted): the VM a disk is attached
+	// to, the group a port is opened in. A name may later resolve to
+	// another resource, and a call there is another call (R-101). Nil in
+	// a record of evo before them, or of a call that resolves none.
+	Parties []string `json:"parties,omitempty"`
+	// ProjectID is the project the request names. A call that addresses
+	// its resource by id and sends no project has none: the write lands
+	// where the resource is, which the call's project does not tell (R-82).
+	ProjectID string `json:"project_id,omitempty"`
+	Zone      string `json:"zone,omitempty"`
 	// Visibility distinguishes resource visibility scopes that share a list
 	// endpoint and name namespace (e.g. "public" vs "private" DNS zones).
 	Visibility string `json:"visibility,omitempty"`
@@ -87,13 +137,16 @@ type Intent struct {
 	S3VersionID string `json:"s3_version_id,omitempty"`
 	// Evidence retained when a network create was accepted but its progress
 	// receipt could not be saved or the call was interrupted after acceptance.
-	AcceptedID        string    `json:"accepted_id,omitempty"`
-	AcceptedOperation string    `json:"accepted_operation,omitempty"`
-	OperationMAC      []byte    `json:"operation_mac,omitempty"`
-	Note              string    `json:"note,omitempty"`
-	Surface           string    `json:"surface"`
-	PID               int       `json:"pid"`
-	StartedAt         time.Time `json:"started_at"`
+	AcceptedID        string `json:"accepted_id,omitempty"`
+	AcceptedOperation string `json:"accepted_operation,omitempty"`
+	OperationMAC      []byte `json:"operation_mac,omitempty"`
+	// Note is what the next run says of the intent when the words of a
+	// call that the cloud did not answer do not fit it (evo login killed
+	// after its key: findings ledger 1.8, № 37); "" for a tool's call.
+	Note      string    `json:"note,omitempty"`
+	Surface   string    `json:"surface"`
+	PID       int       `json:"pid"`
+	StartedAt time.Time `json:"started_at"`
 	// SentAt records when the first write was durably marked (MarkSent).
 	SentAt time.Time `json:"sent_at,omitempty"`
 	// EndedAt records when a returned call was kept with an unknown outcome (End).
@@ -105,7 +158,13 @@ type Intent struct {
 	// OwnerLock identifies receipts whose active writer must hold the OS
 	// lock for this ID. Reusing its PID cannot acquire that lock.
 	OwnerLock bool `json:"owner_lock,omitempty"`
-	Held      bool `json:"held,omitempty"`
+	// Held tells a call that ended at its time limit with the operation
+	// still going (its answer named the same tool as the next step): the
+	// record stays until a call of that step ends the operation, and
+	// StartedAt is when the operation began — the limit of its repeats
+	// counts from there, not from each repeat (release plan 1.9, «Намерение
+	// D92 держит запись, пока операция идёт»).
+	Held bool `json:"held,omitempty"`
 	// Print tells the same call again from another call of the tool on
 	// the same resource (a rule of a security group, a kubectl): the hash
 	// of the record's id and of the arguments that make the call what it
@@ -125,8 +184,20 @@ type Intent struct {
 	// Sent tells a call whose first write went out: it is marked right
 	// before that write is sent (MarkSent), so a process killed after it
 	// leaves the mark.
-	Sent    bool   `json:"sent,omitempty"`
-	Counts  bool   `json:"counts,omitempty"`
+	Sent bool `json:"sent,omitempty"`
+	// Counts tells a record of a call whose every write marks it (Sent)
+	// before it goes out: such a record of a call that is no longer in
+	// flight, not ended and without Sent is of a call killed before it
+	// sent anything, and no reader keeps it (Pending; «Риск», conclusion
+	// 187, У2). A record without it — of evo before the mark — is kept as
+	// it was (У6).
+	Counts bool `json:"counts,omitempty"`
+	// Machine is the machine the call ran on (thisMachine): a pid tells
+	// a process only there. A directory of state may be shared — a volume
+	// of containers, a network disk — and a call that runs on another
+	// machine looks dead here: only a record of this machine is dropped as
+	// one that sent nothing («Риск», conclusion 187, У2-3). A hash, not
+	// the name of the host: the file names nothing of the machine.
 	Machine string `json:"machine,omitempty"`
 	// FloatingIPRetained records that an earlier incomplete VM delete observed a
 	// billed floating IP left in the project (for example with release_ip=false
@@ -139,8 +210,13 @@ type Intent struct {
 	// RetainedFloatingIPUnknown records that an earlier incomplete VM delete
 	// observed an unidentified/unconfirmed floating IP or failed to verify
 	// floating IPs, so releasing known IDs alone cannot clear the remainder.
-	RetainedFloatingIPUnknown bool      `json:"retained_floating_ip_unknown,omitempty"`
-	CutSend                   time.Time `json:"cut_send,omitempty"`
+	RetainedFloatingIPUnknown bool `json:"retained_floating_ip_unknown,omitempty"`
+	// CutSend is when a call that went on with this held operation sent
+	// its write again and was cut before the answer: the operation's
+	// resource may have been changed once more, and the next call asks
+	// rather than sends a third time («Риск», conclusion 177, У13). Zero
+	// when no such send was cut.
+	CutSend time.Time `json:"cut_send,omitempty"`
 	// Canon is the canonical form of the arguments Print is made of; not
 	// saved. The caller sets it before Open and keeps it for Settle.
 	Canon []byte `json:"-"`
@@ -683,6 +759,10 @@ func Keep(in Intent, out history.Outcome) {
 // of the tools, which the folder's state follows.
 func Dir(root string) string { return filepath.Join(config.DataDir(root), "intents") }
 
+// ConfigDir is the directory of the intents of the configuration directory:
+// what belongs to the profiles, not to a folder — evo login's key (№ 37,
+// «Риск», conclusion 75: a login in one folder, doctor in another). ""
+// when there is no configuration directory.
 func ConfigDir() string {
 	if d := config.Dir(); d != "" {
 		return filepath.Join(d, "intents")
@@ -792,7 +872,7 @@ var (
 // any cloud write and is followed by a durable MarkSent before the first HTTP
 // write leaves the process.
 func needsDurableSync(in Intent) bool {
-	return !in.Counts || in.Sent || in.Ended || in.Held || in.FloatingIPRetained ||
+	return in.External || !in.Counts || in.Sent || in.Ended || in.Held || in.FloatingIPRetained ||
 		in.AcceptedID != "" || in.AcceptedOperation != "" || !in.ObservedAt.IsZero() || !in.CutSend.IsZero()
 }
 
@@ -804,6 +884,11 @@ func writeInRoot(root *os.Root, in Intent) error {
 	data, err := json.MarshalIndent(in, "", "  ")
 	if err != nil {
 		return err
+	}
+	// The sanitized argument projection can still be large. Never send
+	// under a receipt the next process cannot read.
+	if in.External && len(data) > maxIntentFileBytes {
+		return os.ErrInvalid
 	}
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
@@ -864,6 +949,9 @@ func Hold(in Intent, out history.Outcome) {
 	_ = write(in)
 }
 
+// notWritten is the refusal of a call whose intent could not be written:
+// a local error, the call not sent (CONFIG_INVALID, code 2) — the same
+// for a tool's call and for evo login («Риск», conclusion 75).
 func notWritten(dir string, err error) error {
 	return clierrors.Wrap(clierrors.CodeConfigInvalid,
 		i18n.Tf("could not write what evo is about to do to %s (%v); nothing was sent to the cloud",
@@ -872,6 +960,14 @@ func notWritten(dir string, err error) error {
 			"Сделайте каталог %s доступным для записи (evo хранит там, что мог оставить в облаке прерванный вызов) и повторите вызов.", filepath.Dir(dir)), err)
 }
 
+// CheckWritable verifies that dir can accept intent records without creating
+// dir or leaving files behind. When dir already exists, it probes creating and
+// removing a file inside dir. When dir does not exist yet, it probes creating
+// a temporary subdirectory in the nearest existing ancestor and a file inside
+// that subdirectory — matching both subdirectory-creation and file-creation
+// rights (distinct on Windows: FILE_ADD_SUBDIRECTORY vs FILE_ADD_FILE). Used
+// before asking for consent so a call that cannot record its intent is refused
+// before the question (#2517).
 func CheckWritable(dir string) error {
 	root, exists, err := openProbeRoot(dir)
 	if err != nil {
@@ -1032,6 +1128,9 @@ var idForm = regexp.MustCompile(`^[0-9a-f]{16}$`)
 // validID tells an id of evo's own form.
 func validID(id string) bool { return idForm.MatchString(id) }
 
+// recordPath is the file of the record id in dir; "" for an id not of
+// evo's form — the path of a removal is never built from what a file says
+// (FB180-1, R-67: the project directory comes with git clone).
 func recordPath(dir, id string) string {
 	if !validID(id) {
 		return ""
@@ -1039,6 +1138,16 @@ func recordPath(dir, id string) string {
 	return filepath.Join(dir, id+".json")
 }
 
+// Pending are the intents of root, oldest first. A record is read only in
+// evo's form: a regular file named by an id of evo's, whose content names
+// the same id; anything else is skipped, not read — a link, another name,
+// another id (FB180-1).
+//
+// A record of a call that sent nothing and will not (Counts, not Sent,
+// not in flight, not ended) is removed, not returned: the request did
+// not go out, so there is nothing to look for. Its age does not matter.
+// It has no line in the journal: nothing was changed, and no end of it
+// was written (a call killed before its first write).
 func Pending(dir string) []Intent {
 	return PendingFor(dir, nil)
 }
@@ -1100,6 +1209,10 @@ func PendingForReadOnly(dir string, admit func(string) bool) []Intent {
 	return out
 }
 
+// Foreign are the files of dir that look like records (*.json) but are
+// not of evo's form: evo neither reads nor removes them, and doctor names
+// them («Риск», conclusion 88: a record skipped silently hides a planted
+// one). The names are the directory's, not evo's.
 func Foreign(dir string) []string {
 	_, foreign := scan(dir, nil, nil)
 	return foreign
@@ -1271,6 +1384,9 @@ func readReceiptInRoot(root *os.Root, dir, name, id string) (Intent, error) {
 	if err := json.Unmarshal(data, &in); err != nil {
 		return in, err
 	}
+	if in.External {
+		in.Canon = in.ExternalCanon
+	}
 	if in.ID != id || strings.TrimSpace(in.Tool) == "" {
 		return in, os.ErrInvalid
 	}
@@ -1299,6 +1415,28 @@ func (in Intent) snapshotOwnerInRoot(root *os.Root, name string) (Intent, error)
 	return final, err
 }
 
+// Settle removes the earlier intents of the same call as done: a later
+// call of it answered, so what the cut one did is now known to that call —
+// an existing resource by the name (D49), a new one, or «already deleted»
+// (D26). The same call is the same tool in the same project with the same
+// arguments (SameCall): another rule of the same security group is another
+// call, and its answer says nothing of this one; nor does a call of the
+// same arguments whose resolved target or parties differ (R-101). A record
+// without a print (evo before the print) is the same call by its name or its
+// target, as it was. Only a record that began no later than done and is not
+// in flight is removed: the answer of one of two calls in flight says
+// nothing of the other, whose record must outlive it (the interim delta
+// audit of 1.9, FB19I-13 and FB19I-34; «Риск», conclusion 177, У4, У6 and У8). An
+// operation going on (Held) is not a cut call: the call that ends it
+// closes it. A record another key left is kept and returned: the key of
+// done may not see what that key changed — its «already deleted» is a 404
+// of its own view, not the outcome of the cut call (R-82, «Риск»,
+// conclusion 128). A record with a print and no key is of a call whose
+// key was not known: no repeat settles it. Each record removed gets the
+// line out: what the call that settled it says of the cut one — the
+// caller's to tell (found with the id it made, removed, unknown).
+// When sameProject is set, cleanup requires an admitted project and a known
+// matching key. A nil predicate preserves unrestricted settlement.
 func Settle(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
 	_, kept = SettleRecords(dir, done, out, sameProject)
 	return kept
@@ -1348,6 +1486,11 @@ func SettleRecordsWithIDs(dir string, done Intent, out history.Outcome, sameProj
 			continue
 		}
 		if in.Print != "" {
+			// The same arguments are the same call only on the same
+			// resources: a name may resolve to another resource now (a
+			// group renamed and its name taken by a new one, a VM's name
+			// given to another VM), and the outcome there says nothing
+			// of the cut call (R-101).
 			if !in.sameCallForSettle(done) ||
 				in.Target != "" && done.Target != "" && !sameTarget(in.Target, done.Target, done.TrimSelectors) ||
 				in.Parties != nil && done.Parties != nil && !slices.Equal(in.Parties, done.Parties) {
@@ -1529,6 +1672,12 @@ func Discard(in Intent) {
 	in.removeFiles()
 }
 
+// journal writes the line of what is known now of the record in, before
+// the record changes: a process killed between the two leaves the line
+// and the record, not neither («Риск», conclusion 296, У4). A line that
+// cannot be written is said once on stderr, and the record changes as it
+// would: a journal that fails leaves no intent hanging. A record not of
+// evo's form (its id) has no line: it is no record of a call.
 func journal(in Intent, out history.Outcome) {
 	_ = journalLine(in, out, false)
 }

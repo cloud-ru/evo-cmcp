@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package kubetools runs kubectl/helm against a Managed Kubernetes cluster
@@ -16,8 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // resolve finds a kubectl/helm binary even when PATH is minimal (the MCP server
@@ -72,7 +74,9 @@ func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, n
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, resolve(name), args...)
-	cmd.Env = append(childEnv(os.Environ()), "KUBECONFIG="+f.Name())
+	cmd.Env = config.KubeChildEnv()
+	// Disable ~/.kube/kuberc aliases and defaults after argument checks (R-05).
+	cmd.Env = append(cmd.Env, "KUBERC=off", "KUBECONFIG="+f.Name())
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -90,18 +94,6 @@ func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, n
 		return string(out), fmt.Errorf(i18n.T("%s timed out after %s: %w", "%s: тайм-аут после %s: %w"), name, timeout, context.DeadlineExceeded)
 	}
 	return string(out), err
-}
-
-func childEnv(env []string) []string {
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		name, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(name, "CLOUDRU_") || strings.HasPrefix(name, "EVOLUTION_SERVICE_ACCOUNT_KEY_") || name == "MCP_BEARER_TOKEN" || name == "KUBERC" {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out, "KUBERC=off")
 }
 
 // Kubectl runs a kubectl command; stdin optional (for `apply -f -`).

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -11,11 +12,18 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
+// renderVMCreated shows the answer of evo vm create: the answer's table,
+// then, each on a line of its own, how to log in and where the VM is
+// recorded — the ssh command, the password evo generated (this is its only
+// copy) and the directory to run evo status and evo vm delete from.
+// Dogfood 1.2.1: "ssh user1@IP" was refused, the password was lost, and
+// nothing said that the key and the state are in the directory evo ran in.
+// --json prints the answer as it is.
 func renderVMCreated(p *output.Printer, w io.Writer, text string) error {
 	var m map[string]any
 	if err := json.Unmarshal([]byte(text), &m); err != nil {

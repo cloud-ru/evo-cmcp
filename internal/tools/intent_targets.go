@@ -1,21 +1,23 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"sort"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // vmTarget is the target of a call that names a VM by vm_id or by name
@@ -41,7 +43,7 @@ func vmTarget(tool string) func(ctx context.Context, r *Registry, args map[strin
 		if err != nil {
 			return "", "", err
 		}
-		_, target := intentResource(tool, map[string]any{"vm_id": vm.ID})
+		_, target := r.intentResource(tool, map[string]any{"vm_id": vm.ID})
 		return "", target, nil
 	}
 }
@@ -75,6 +77,17 @@ func vmSettled(tool string) func(ctx context.Context, r *Registry, args map[stri
 	}
 }
 
+// groupTarget is the target of a call that names a security group in arg
+// by its id or its name (changeRule.target): the group's id, read as the
+// plan of the tool reads it (securityGroupFor), so a cut call is found
+// however the repeat spells the group (release plan 1.9, #1608). Nothing
+// is read for a call its arguments refuse (valid): it is left as it spells
+// the group, and the plan refuses it in its own words and order, before
+// anything is sent. A name that is no group, or two, refuses the call
+// here with the error the plan would give, as vmTarget does: no record is
+// opened for it, so a refusal that sent nothing does not settle the record
+// of a cut call of the same arguments (R-101; «Риск · 1.9 (2)», check of
+// #1726).
 func groupTarget(tool, arg string, valid func(args map[string]any) error) func(ctx context.Context, r *Registry, args map[string]any) (name, target string, err error) {
 	return func(ctx context.Context, r *Registry, args map[string]any) (string, string, error) {
 		ref := stringArg(args, arg)
@@ -92,7 +105,7 @@ func groupTarget(tool, arg string, valid func(args map[string]any) error) func(c
 		if err != nil {
 			return "", "", err
 		}
-		_, target := intentResource(tool, map[string]any{arg: group.ID})
+		_, target := r.intentResource(tool, map[string]any{arg: group.ID})
 		return "", target, nil
 	}
 }
@@ -115,7 +128,7 @@ func securityGroupFor(ctx context.Context, eng *engine.Engine, ref string) (*pro
 func (r *Registry) partiesOf(ctx context.Context, tool string, args map[string]any) []string {
 	var out []string
 	ctx = resolvedOnly(ctx)
-	for _, a := range decls[tool].IDArgs {
+	for _, a := range r.declOf(tool).IDArgs {
 		ref := stringArg(args, a.name)
 		if a.party == nil || ref == "" {
 			continue
@@ -170,6 +183,52 @@ func partyFloatingIP(ctx context.Context, r *Registry, ref string) (string, erro
 	return fip.ID, nil
 }
 
+// Offline review has no module catalog. Require the recorded target and
+// project to agree with the arguments saved before the write. Eligible
+// independently checks the profile owner and the receipt lifecycle.
+func validExternalReview(in intent.Intent, project string) bool {
+	if in.TokenSource != "profile" || in.Module == "" || in.Version == "" || in.Operation != in.Tool ||
+		!projectscope.IsNonZeroUUID(in.ProjectID) || !projectscope.SameExactID(in.ProjectID, project) {
+		return false
+	}
+	var args map[string]any
+	if CheckExternalJSON(in.ExternalCanon) != nil || json.Unmarshal(in.ExternalCanon, &args) != nil ||
+		args["project_id"] != in.ProjectID {
+		return false
+	}
+	group, _, _ := strings.Cut(in.Tool, "_")
+	arg, id, ok := strings.Cut(in.Target, "=")
+	if d, known := decls[in.Tool]; known {
+		op := d.Op
+		if !d.Embedded || op == nil || op.Kind != "mutation" || op.Module != in.Module || op.Version != in.Version {
+			return false
+		}
+		if op.MutationKind == "create" {
+			// A create has no object ID before the send. The proof may
+			// repeat a supplied name exactly, never an omitted one.
+			return op.TargetArg == "" && in.Target == "" && in.TargetID == "" && op.ValidCreateReceiptName(in.Name) &&
+				(len(args) == 1 || len(args) == 2 && in.Name != "" && args["name"] == in.Name)
+		}
+		if op.TargetArg != arg || !projectscope.IsNonZeroUUID(id) {
+			return false
+		}
+	} else if !validOfflineExternalTool(group, in.Tool) {
+		return false
+	}
+	if in.Name != "" || !ok || arg == "project_id" || !historyIdent.MatchString(arg) ||
+		in.TargetID != canonicalExternalTarget(id) {
+		return false
+	}
+	// External IDs can be namespaced. Validate each component without
+	// cleaning or rewriting the provider's opaque identifier.
+	for part := range strings.SplitSeq(id, "/") {
+		if _, valid := projectscope.ValidStrictResourceID(part); !valid || part == "." || part == ".." {
+			return false
+		}
+	}
+	return args[arg] == id
+}
+
 // CheckManualIntentScope uses the project and repeat rules of the exact tool.
 // In particular, a manual review cannot change the evidence for a network retry
 // or accept a receipt whose target form does not match the tool's rules.
@@ -178,6 +237,15 @@ func CheckManualIntentScope(in intent.Intent, cfg config.Config) error {
 		return errors.New(i18n.T("This receipt protects a network create from being repeated. Verify its target with the original key.", "Эта квитанция защищает от повторного создания сетевого ресурса. Проверьте цель исходным ключом."))
 	}
 	d, ok := decls[in.Tool]
+	if in.External {
+		if validExternalReview(in, cfg.ProjectID) {
+			return nil
+		}
+		return errors.New(i18n.T("Cannot verify the project and target of the external operation.", "Не удалось подтвердить проект и цель внешней операции."))
+	}
+	if d.Embedded {
+		return errors.New(i18n.T("Missing module receipt.", "Нет квитанции модуля."))
+	}
 	// VM deletion can retain an address after the call has ended. Its
 	// receipt carries the exact project, VM and retained addresses. Never
 	// suppress an ongoing operation or a still unidentified address.
@@ -213,7 +281,7 @@ func validManualIntentTarget(in intent.Intent) bool {
 			return false
 		}
 	} else {
-		wantName, wantTarget = intentResource(in.Tool, args)
+		wantName, wantTarget = decls[in.Tool].intentResource(args)
 	}
 	if wantName != in.Name || wantTarget != in.Target {
 		return false

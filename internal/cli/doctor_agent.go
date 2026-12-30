@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -8,11 +9,19 @@ import (
 	"os"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
+// agentEntryChecks checks evo's entry in the file of each client that
+// starts evo by its full path (agentClient.fullPath: Claude Desktop): the
+// app does not read PATH, and when the path is gone — an update, a move —
+// it stops starting evo without a word of evo's («Риск», conclusion 31,
+// recommendation (б)). One check per entry: the evo it starts is there and
+// is this one, and the profile of its --profile is there. A client with no
+// file on this system, or no entry of evo in it, is not checked: evo was
+// not connected there. A warning, never a failure of the key.
 func agentEntryChecks() []tools.DoctorCheck {
 	var checks []tools.DoctorCheck
 	for _, c := range agentClients {

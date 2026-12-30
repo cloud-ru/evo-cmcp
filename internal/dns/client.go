@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package dns is a client for the Cloud.ru Evolution DNS API
@@ -21,10 +22,10 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 const defaultBaseURL = "https://dns.api.cloud.ru"
@@ -61,6 +62,9 @@ type Operation struct {
 	UpdatedAt string `json:"updatedAt,omitempty"`
 }
 
+// UnmarshalJSON also reads resourceId, the name in the spec: with only
+// resource_id, dns_zone_create could not return the new zone's id
+// (api-contract §4.10).
 func (o *Operation) UnmarshalJSON(b []byte) error {
 	type plain Operation
 	var r struct {

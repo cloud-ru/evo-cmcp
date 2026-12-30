@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -9,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
-	"github.com/cloud-ru/evo-cmcp/internal/verify"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/verify"
 )
 
 // Verify probes the exposed ports of the active deployment and prints the
@@ -26,12 +27,17 @@ func (e *Engine) Verify(ctx context.Context) error {
 		return err
 	}
 
+	// Nothing deployed is not "healthy": verify, like logs, inspects a
+	// running deployment and exits 4 without one (DECISIONS D11), so a
+	// script's "deploy && verify" cannot pass on an empty directory.
 	active := stateFile.PrimaryDeployment()
 	if active == nil {
 		return clerrors.New(clerrors.CodeVMNotFound,
 			i18n.T("no active deployment to verify", "активного развёртывания нет, проверять нечего"),
 			deployFirst())
 	}
+	// The service of a deployment deploy has not finished is not up by
+	// design: said as such, not as unhealthy (D76).
 	if err := deployUnfinished(active); err != nil {
 		return err
 	}

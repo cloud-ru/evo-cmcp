@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package login
@@ -11,7 +12,7 @@ import (
 	"net/http"
 	"slices"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
 // Discovery is what the login reads of the issuer's discovery document
@@ -24,6 +25,8 @@ type Discovery struct {
 	CodeChallengeMethods  []string `json:"code_challenge_methods_supported"`
 }
 
+// discover reads the discovery document of c.Issuer and takes it only
+// when CheckDiscovery does (contract B-1, step 2; invariant 1).
 func (c *Config) discover(ctx context.Context) (Discovery, error) {
 	var d Discovery
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Issuer+"/.well-known/openid-configuration", nil)

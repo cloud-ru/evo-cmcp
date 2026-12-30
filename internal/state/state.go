@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package state
@@ -10,10 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clierr "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clierr "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // CurrentVersion is the state file format this build reads and writes.
@@ -447,8 +448,13 @@ func (f *File) ActiveDeployment() *DeploymentRecord {
 // SourceProvision is DeploymentRecord.Source of a VM of provision.
 const SourceProvision = "provision"
 
+// SourceDeployApply is DeploymentRecord.Source of a VM of deploy_apply
+// (D82).
 const SourceDeployApply = "deploy_apply"
 
+// ActiveComposeDeployment returns the first deployment not destroyed that
+// deploy works on — not the VM of provision (Source), which runs no
+// compose file (D62) — or nil.
 func (f *File) ActiveComposeDeployment() *DeploymentRecord {
 	for i := range f.Deployments {
 		if f.Deployments[i].Status != "destroyed" && f.Deployments[i].Source != SourceProvision {
@@ -458,6 +464,11 @@ func (f *File) ActiveComposeDeployment() *DeploymentRecord {
 	return nil
 }
 
+// PrimaryDeployment is the deployment logs, verify and status work on
+// without a target: deploy's (ActiveComposeDeployment) — provision's VM
+// next to it runs no compose file (D62; agent run of 1.7.0, №3) — else the
+// first not destroyed, provision's VM of a folder that has nothing else;
+// nil when there is none.
 func (f *File) PrimaryDeployment() *DeploymentRecord {
 	if d := f.ActiveComposeDeployment(); d != nil {
 		return d
@@ -573,6 +584,14 @@ func (f *File) RemoveDeployment(id string) {
 	f.Deployments = f.Deployments[:n]
 }
 
+// UpToDate reports whether the deployment of rec finished with the compose
+// file of hash: a repeat of deploy then has nothing to do (unchanged). A
+// deploy cut before 'docker compose up' — at the wait for SSH, by the
+// bound of the call (D69) — leaves the record running with the new
+// ComposeHash and the old DeployedHash: not up to date, the repeat goes on.
+// A record from before 1.8.1 has no DeployedHash: one of deploy keeps the
+// old rule (its ComposeHash); one of deploy_apply, whose record is running
+// before anything ran on the VM, is never up to date.
 func (r *DeploymentRecord) UpToDate(hash string) bool {
 	if r.Status != "running" {
 		return false

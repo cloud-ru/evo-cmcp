@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -15,12 +16,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // handleVMGet returns LIVE details for a single VM (by vm_id or name): its
@@ -59,6 +60,9 @@ func vmReadRefs(args map[string]any) []string {
 	return refs
 }
 
+// checkedVMGetSelector validates vm_get's vm_id/name selector locally before
+// project admission and any HTTP calls (including IAM token requests on
+// --allow-project servers, D133).
 func checkedVMGetSelector(name string, next Handler) Handler {
 	if name != "vm_get" {
 		return next
@@ -71,6 +75,9 @@ func checkedVMGetSelector(name string, next Handler) Handler {
 	}
 }
 
+// checkVMGetArgs validates vm_get's vm_id/name selector locally before project
+// admission and any HTTP calls (including IAM token requests on --allow-project
+// servers, D133). A missing selector is rejected by handleVMGet before auth.
 func checkVMGetArgs(args map[string]any) error {
 	ref, key, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
 	if err != nil {
@@ -98,6 +105,9 @@ func checkVMGetArgs(args map[string]any) error {
 }
 
 func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string, bool) {
+	// Both: the vm_id was taken and the name dropped without a word (QA
+	// 20.10, QA-11), as release_floating_ip did with id and ip_address; one
+	// of only spaces was dropped as well (break r4, R4-11).
 	if err := checkVMGetArgs(args); err != nil {
 		return errResult(err), true
 	}
@@ -306,6 +316,15 @@ func validTaskPage(p *provision.VMTaskPage, offset, requested, previousTotal int
 	return n <= limit && n <= total-offset && (n > 0 || offset == total)
 }
 
+// handleVMConsole answers where a person opens the console of one VM, and
+// whether the VM can have one now (D110, variant (a); brief vm-console.md).
+// It is a read: evo does not order the console, never calls the method that
+// hands it out, and no answer carries the console fields of the card — the
+// types of provision drop them, and hideConsole drops them from the bodies
+// of refusals. console_available is a necessary condition, not a promise:
+// true only while the VM is running. No next_tool in any state: a stopped VM
+// is someone's decision, and the step is text in note («Риск», conclusion
+// 240, У4).
 func (s *Registry) handleVMConsole(ctx context.Context, args map[string]any) (string, bool) {
 	ref, _, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
 	if err != nil {
@@ -457,6 +476,15 @@ func (s *Registry) handleVMList(ctx context.Context, args map[string]any) (strin
 	return toJSON(map[string]any{"vms": out}), false
 }
 
+// vmPowerAction is a power operation on a VM (D99, the first wave of
+// second-day operations; docs/internal/briefs/ops-wave-1.md §2): the
+// command of POST /vms/{id}/set-power, the state the VM is taken from,
+// the transient state the command puts it in and the state the transition
+// ends in; already and done are the statuses of the answer — of a repeat
+// that finds the change made and of the change this call made. An action
+// every send of which is a change of its own (a reboot: from and to are
+// one state) has no already: the target state before the command is not
+// a change made, and after it counts only once the transition was seen.
 type vmPowerAction struct {
 	command, from, via, to string
 	already, done          string
@@ -470,7 +498,14 @@ type vmPowerAction struct {
 	// «to start», «the start». The texts of a refusal are made of them,
 	// not of the platform's command.
 	verb, noun [2]string
-	billed     [2]string
+	// billed is the note of the price class of the VM after the change,
+	// {en, ru}: what the change starts to bill, or that evo does not know
+	// what the state it leaves the VM in is billed for. No number without
+	// a probe of the price (CLAUDE.md §6, axis 4).
+	billed [2]string
+	// interrupts is what stops working while the change is in effect,
+	// {en, ru}; empty for a change that interrupts nothing. The preview
+	// names it (D99, §4.2: the downtime is said before the question).
 	interrupts [2]string
 }
 
@@ -488,10 +523,14 @@ var vmPowerActions = map[string]vmPowerAction{
 		message: [2]string{"vm_stop stops the running VM (power_off). Whether the platform starts it again later (vm_start) is not checked in advance.",
 			"vm_stop останавливает работающую ВМ (power_off). Примет ли платформа запуск обратно (vm_start), заранее не проверяется."},
 		verb: [2]string{"stop", "останавливать"}, noun: [2]string{"the stop", "остановку"},
+		// Saving is why a VM is stopped; the preview must not let it be
+		// counted on («Риск», conclusion 132, У1).
 		billed: [2]string{"price unknown: stopping may not stop the charges for the VM, its disk and its public IP — do not count on a saving without the tariff at tariff_url",
 			"цена неизвестна: остановка может не прекратить списания за ВМ, диск и публичный IP — на экономию без тарифа по tariff_url не рассчитывайте"},
 		interrupts: [2]string{"the VM and everything that runs on it stop answering until vm_start; unsaved data in the VM's memory may be lost",
 			"ВМ и всё, что на ней работает, перестаёт отвечать до vm_start; несохранённые данные в памяти ВМ могут быть потеряны"}},
+	// from and to are one state: every send is a reboot of its own (§5).
+	// No billed: a reboot starts and stops no charge.
 	"vm_reboot": {command: provision.PowerReboot, from: "running", via: "rebooting", to: "running",
 		done: "rebooted", unseen: "reboot_accepted",
 		message: [2]string{"vm_reboot reboots the running VM (reboot); every call is a new reboot: a repeat reboots the VM again. Whether its services come back on their own depends on the VM: verify checks.",
@@ -521,14 +560,23 @@ func vmToolTo(state string) string {
 	return ""
 }
 
-var vmSettling = map[string]bool{"starting": true, "stopping": true, "rebooting": true, "creating": true, "updating": true}
+// vmSettling are the states of a VM another change put it in and the
+// platform takes it out of on its own: a power tool waits for them to
+// settle before it decides (П4, as a disk's, D53).
+var vmSettling = map[string]bool{"starting": true, "stopping": true, "rebooting": true, "rebuilding": true, "creating": true, "updating": true}
 
 // vmNothingToChange are the states of a VM there is nothing to power: it
 // is being deleted, or was never made.
 var vmNothingToChange = map[string]bool{"deleting": true, "error_deleting": true, "error_creating": true}
 
+// vmSettleTimeout bounds the wait before the question for a VM in a
+// transient state of another change, as a disk's (D53: 30 s, under the
+// call timeout of MCP clients).
 const vmSettleTimeout = 30 * time.Second
 
+// vmPowerTimeout bounds the wait for the transition a power command
+// started. How long the platform takes is not measured yet (probe Г-10 of
+// the 1.9 plan): the bound is the one evo holds a new disk to.
 const vmPowerTimeout = 5 * time.Minute
 
 // A change also requires a card from CloudAPI implementations that can
@@ -549,6 +597,12 @@ func vmDetailForChange(ctx context.Context, eng *engine.Engine, id string) (*pro
 	return vm, err
 }
 
+// planVMPower is the planner of a power tool (gate.go; D99, П1–П6): it
+// reads the VM before the question and answers by its state — the change
+// is made already (a repeat: success with no question and no write), it
+// is on its way (waited for with no question and no second command),
+// there is nothing to change (refused before the question), or the
+// preview of the command.
 func (s *Registry) planVMPower(tool string) Planner {
 	act := vmPowerActions[tool]
 	return func(ctx context.Context, args map[string]any) (*Plan, error) {
@@ -611,6 +665,10 @@ func (s *Registry) planVMPower(tool string) Planner {
 			text, isErr := s.finishVMPower(ctx, eng, tool, act, vm, args, false, since)
 			return answered(text, isErr), nil
 		case vmStable[state] && state != act.from:
+			// A stable state the action neither starts from nor ends in:
+			// nothing to do here, and the tool that takes the VM to where
+			// the action starts is the step — with a preview and a
+			// question of its own (§5.1: a reboot is not a way to start).
 			err := clierrors.New(clierrors.CodeUsage,
 				i18n.Tf("VM %s is in state %s: there is nothing to %s", "ВМ %s в состоянии %s: %s нечего", quoteCloud(vm.ID), quoteCloud(state), i18n.T(act.verb[0], act.verb[1])),
 				i18n.Tf("It has to be %s first.", "Сначала она должна быть в %s.", act.from))
@@ -631,6 +689,9 @@ func (s *Registry) planVMPower(tool string) Planner {
 			will["public_ip"] = public
 		}
 		if act.billed != [2]string{} {
+			// What the change starts to bill, as a create's preview says
+			// it: no price without a probe of the price — the class and
+			// where the rates are (CLAUDE.md §6, axis 4).
 			will["price_classes"] = []engine.ResourcePrice{{Resource: engine.ResourceVM, Class: engine.PricePaidUnpriced,
 				Note: i18n.T(act.billed[0], act.billed[1])}}
 			will["tariff_url"] = engine.TariffURL(engine.ResourceVM)
@@ -689,6 +750,14 @@ func (s *Registry) vmPowerRefused(ctx context.Context, eng *engine.Engine, tool 
 	if provision.HTTPStatus(cause) != http.StatusUnprocessableEntity {
 		return errAnswer(cause, map[string]any{"vm_id": vm.ID, "state": now.State}), true
 	}
+	// One machine field for the cause, of the form of a quota refusal's
+	// (details.cause); the platform's own code goes beside it as the
+	// platform worded it (conclusion 111, У4). The state the command is
+	// accepted in is not the cause of its refusal: the platform refuses
+	// for a reason of its own (changes prohibited in the zone), which a
+	// repeat does not get past (conclusion 123, К3); nor does a repeat
+	// from the state the preview warned of. Only a state that moved
+	// between the plan and the command is one to wait out.
 	noRepeat := i18n.T("A repeat will not help: the platform does not take this command for this VM now. The Cloud.ru console or support is the way.",
 		"Повтор не поможет: платформа сейчас не принимает эту команду для этой ВМ. Путь — консоль Cloud.ru или поддержка.")
 	details := map[string]any{"cause": "state"}
@@ -721,12 +790,30 @@ func platformCode(err error) string {
 	var body []struct {
 		Code string `json:"code"`
 	}
+	// A code that is no token — a sentence, an injection — is not a code:
+	// it would go into a machine field as whatever the body says (A19-32,
+	// #2435; the form of operationCode).
 	if json.Unmarshal([]byte(se.Body), &body) != nil || len(body) == 0 || !operationToken.MatchString(body[0].Code) {
 		return ""
 	}
 	return body[0].Code
 }
 
+// finishVMPower waits for the end of the transition of act and answers
+// it (П5): the target state is the success; the limit of an MCP call
+// (D69) is the transient state and — for the call that sent the command
+// (sent) — the same call as the next step, which finds the VM on its way
+// and waits again without a command; a transition somebody else started,
+// and one this call's own limit ran out on, name the read of the VM
+// (vm_get) as the next step — a status that says the change is going on
+// always names one (Н3). A VM that left the transition for another state
+// is an error with that state.
+//
+// since, when not zero, is the start of this very operation by an earlier
+// call of this key (heldSince): the call is a step of evo's own change and
+// goes on with it as the call that sent the command does — but only until
+// the limit of the operation, counted from its start and not from each
+// repeat; past it evo waits no more, and the next step is the read.
 func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool string, act vmPowerAction,
 	vm *provision.VMDetail, args map[string]any, sent bool, since time.Time) (string, bool) {
 	started := clock.Now()
@@ -748,6 +835,12 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 	// target reads as reached only after the transition was seen.
 	moved := !sent
 	if sent && act.everySendIsAChange() && vm.State != act.via {
+		// The target is the state the VM is in already, so a wait for it
+		// says nothing: the VM is watched for leaving it. A command taken
+		// and no change seen in the time another change is given to
+		// settle is said as such — evo does not know whether the VM went
+		// through faster than it reads or has not begun; not the end, and
+		// not an error a repeat would answer with a second change (§5.2).
 		last, timedOut, atLimit, reads, err := s.waitVM(ctx, eng, vm, vmSettleTimeout,
 			func(st string) (bool, error) { return st != act.from, nil })
 		switch {
@@ -776,6 +869,10 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 			// The command is taken and the state has not moved yet.
 			return false, nil
 		case st == act.from:
+			// On its way, and back where it was: the change did not take
+			// place. Not «still waiting» — a wait here, with a next step,
+			// would send the command again on the consent already given
+			// («Риск», conclusion 123, К2).
 			return true, clierrors.New(clierrors.CodeAPIError,
 				i18n.Tf("%s of VM %s did not take place: the VM was %s and is %s again", "%s ВМ %s не состоялся: ВМ была в %s и снова в %s", i18n.T(act.noun[0], act.noun[1]), quoteCloud(vm.ID), act.via, quoteCloud(st)),
 				i18n.T("What to do with the VM is the person's decision; vm_get shows it.", "Что делать с ВМ — решает человек; её показывает vm_get."))
@@ -903,12 +1000,25 @@ func folderDeploymentOn(stateDir, id string) bool {
 	return false
 }
 
+// vmResizeTimeout bounds the wait for the end of a change of flavor the
+// call sent. The platform took 86–162 s for a running VM (probe Г-10,
+// 4 of 4) and 10–46 s for a stopped one (1 of 1): the bound of a power
+// change holds them with a margin.
 const vmResizeTimeout = 5 * time.Minute
 
 // vmResizeNamesShown is how many flavors a refusal of an unknown target
 // names; list_flavors shows them all.
 const vmResizeNamesShown = 15
 
+// planVMResize is the planner of vm_resize (gate.go; D99;
+// docs/internal/briefs/ops-wave-1.md §6): it reads the VM and the flavors
+// of the project before the question and answers by what it read — the VM
+// is on the target already (a repeat: success with no question and no
+// write), the change is on its way (waited for with no question and no
+// second request), there is nothing to change or the target cannot be had
+// (refused before the question), or the preview of the change. The
+// platform takes the change of a running VM and of a stopped one alike
+// (Г-10): evo neither stops nor starts the VM.
 func (s *Registry) planVMResize() Planner {
 	const tool = "vm_resize"
 	return func(ctx context.Context, args map[string]any) (*Plan, error) {
@@ -984,6 +1094,9 @@ func (s *Registry) planVMResize() Planner {
 				i18n.Tf("VM %s is in state %s: there is nothing to resize", "ВМ %s в состоянии %s: менять конфигурацию нечего", quoteCloud(vm.ID), quoteCloud(vm.State)),
 				i18n.T("vm_get shows the VM; what to do with it is the person's decision.", "ВМ показывает vm_get; что с ней делать — решает человек."))
 		}
+		// A known limit of the pair: the flavor is not given in the zone of
+		// the VM. Refused before the question, so that no step is taken
+		// for a change that will not pass («Риск», conclusion 150, У1).
 		if vm.Zone != nil {
 			if err := provision.FlavorOutOfZone(target, vm.Zone.ID, vm.Zone.Name); err != nil {
 				return nil, err
@@ -1048,10 +1161,16 @@ func onFlavor(vm *provision.VMDetail, target *provision.Flavor) bool {
 	return vm.Flavor != nil && vm.Flavor.ID == target.ID
 }
 
+// resizingTo reports whether the VM is in a change of flavor to target:
+// updating, its card naming the target already (Г-10: the first read
+// after the request does).
 func resizingTo(vm *provision.VMDetail, target *provision.Flavor) bool {
 	return vm.State == "updating" && onFlavor(vm, target)
 }
 
+// flavorFacts is what tells one flavor from another in the price or the
+// work of the VM («Риск», conclusion 150, У3): the size, the guaranteed
+// share of a vCPU, the GPUs, whether the platform may stop the VM (spot).
 func flavorFacts(f *provision.Flavor) map[string]any {
 	if f == nil {
 		return nil
@@ -1064,11 +1183,19 @@ func flavorFacts(f *provision.Flavor) map[string]any {
 		"cpu_share": f.Share, "gpu": gpu, "spot": f.Spot()}
 }
 
+// flavorCostsMore reports whether flavor to is more than from on any axis
+// the price is made of — vCPU, RAM, the guaranteed share of a vCPU, GPUs —
+// or leaves spot for a flavor the platform does not stop. The name takes
+// no part: two flavors of one size are not told apart by the alphabet
+// («Риск», conclusion 200, У1).
 func flavorCostsMore(from, to *provision.Flavor) bool {
 	return to.VCPUs > from.VCPUs || to.RAMGB > from.RAMGB || shareCompare(to, from) > 0 ||
 		flavorGPUs(to) > flavorGPUs(from) || (from.Spot() && !to.Spot())
 }
 
+// flavorHoldsLess reports whether flavor to is less than from on any axis
+// of what a workload runs on — vCPU, RAM, the guaranteed share of a vCPU,
+// GPUs — or goes to spot, which the platform may stop (conclusion 200, У1).
 func flavorHoldsLess(from, to *provision.Flavor) bool {
 	return to.VCPUs < from.VCPUs || to.RAMGB < from.RAMGB || shareCompare(to, from) < 0 ||
 		flavorGPUs(to) < flavorGPUs(from) || (!from.Spot() && to.Spot())
@@ -1114,6 +1241,11 @@ func (s *Registry) resizeWill(eng *engine.Engine, vm *provision.VMDetail, target
 	if _, public := vmIPs(vm); public != "" {
 		will["public_ip"] = public
 	}
+	// No price without a probe of the price of a VM after the change (Г-22
+	// has one run): the class and where the rates are (CLAUDE.md §6, axis
+	// 4). A target more on any axis of the price is said to cost more in
+	// words; a smaller one is not called a saving (conclusion 150, В2;
+	// conclusion 200, У1).
 	note := i18n.T("price unknown, the resource is billable: the VM is billed for its flavor by the rates at tariff_url; the price after the change is not calculated",
 		"цена неизвестна, ресурс платный: ВМ тарифицируется по своей конфигурации, тарифы — по tariff_url; цена после смены не рассчитывается")
 	if vm.Flavor == nil || flavorCostsMore(vm.Flavor, target) {
@@ -1126,16 +1258,28 @@ func (s *Registry) resizeWill(eng *engine.Engine, vm *provision.VMDetail, target
 			"новая конфигурация прерываемая (spot): платформа может остановить ВМ в любой момент")
 	}
 	if vm.State == "running" {
+		// Whether the guest OS restarts in the change the probe does not
+		// see (Г-10: no stopped state in the chain): said as unknown, not
+		// as «no downtime».
 		will["interrupts"] = i18n.T("whether the change restarts the guest OS of the running VM is not known: plan for a short downtime",
 			"перезапускает ли смена гостевую ОС работающей ВМ — неизвестно: заложите короткий простой")
 	}
 	if vm.Flavor != nil && flavorHoldsLess(vm.Flavor, target) && folderDeploymentOn(eng.StateDir, vm.ID) {
+		// A warning, not a refusal: a smaller flavor is undone the same
+		// way and touches no data (conclusion 150, В4).
 		will["folder_deployment"] = i18n.T("this folder's deployment is on this VM: a smaller flavor may not hold what it runs; verify shows whether it answers",
 			"на этой ВМ — развёртывание этой папки: меньшая конфигурация может не вместить то, что на ней работает; отвечает ли оно — покажет verify")
 	}
 	return will
 }
 
+// vmResizeRefused answers a change of flavor that failed. A lost answer
+// may be a change taken: the VM is read again — updating, or on the
+// target, the call goes on as if it were taken; gone, it is not found;
+// else the error with the state and flavor the VM has. The cause is one
+// machine field (details.cause: quota, state, refused) beside the
+// platform's code. A VM that is stopped is said to stay stopped on the
+// old flavor, with vm_start as the step («Риск», conclusion 150, У1).
 func (s *Registry) vmResizeRefused(ctx context.Context, eng *engine.Engine, vm *provision.VMDetail, target *provision.Flavor,
 	args map[string]any, planned string, cause error) (string, bool) {
 	if ctx.Err() != nil {
@@ -1185,6 +1329,15 @@ func (s *Registry) vmResizeRefused(ctx context.Context, eng *engine.Engine, vm *
 		hint, cause), fields), true
 }
 
+// finishVMResize waits for the end of a change of flavor to target and
+// answers it (axis 2): the VM on the target, out of updating, is the
+// success; the limit of an MCP call is resizing with — for the call that
+// sent the change (sent), or a step of evo's own change younger than its
+// limit (since) — the same call without consent as the next step, which
+// finds the VM updating and waits again with no second request; a change
+// somebody else started names the read of the VM. A VM that left updating
+// on the flavor it had, or for another state, is an error with that state
+// and flavor, and no step with consent.
 func (s *Registry) finishVMResize(ctx context.Context, eng *engine.Engine, vm *provision.VMDetail, target *provision.Flavor,
 	args map[string]any, sent bool, since time.Time) (string, bool) {
 	const tool = "vm_resize"
@@ -1206,6 +1359,10 @@ func (s *Registry) finishVMResize(ctx context.Context, eng *engine.Engine, vm *p
 	// moved: the VM was seen in the change. A call that sent nothing found
 	// it there.
 	moved := !sent || vm.State == "updating"
+	// onTarget: a read after the call's own request found the VM settled
+	// on the target without updating seen. It is taken as the end only on
+	// a second such read («Риск», conclusion 200, remark 1): one read is
+	// not proof the change ran and not that it has not begun.
 	onTarget := false
 	last, timedOut, atLimit, reads, err := s.waitVMDetail(ctx, eng, vm, limit, func(d *provision.VMDetail) (bool, error) {
 		switch {
@@ -1232,6 +1389,8 @@ func (s *Registry) finishVMResize(ctx context.Context, eng *engine.Engine, vm *p
 	})
 	elapsed := int(clock.Since(started).Seconds())
 	if onFlavor(last, target) {
+		// Whichever call saw the target, the folder's record follows it
+		// (conclusion 150, У2).
 		s.followFlavor(eng, vm.ID, target)
 	}
 	settled := onTarget && vmStable[last.State] && onFlavor(last, target)
@@ -1333,6 +1492,11 @@ func vmResizeFieldsElapsed(vm *provision.VMDetail, elapsed int) map[string]any {
 	return fields
 }
 
+// followFlavor makes the folder's records of the VM id name the flavor
+// target («Риск», conclusion 150, У2): status and the next deploy show the
+// flavor the VM has. Best effort, as recording a deployment: the answer
+// names the flavor either way, and a folder with no record of the VM is
+// not written.
 func (s *Registry) followFlavor(eng *engine.Engine, id string, target *provision.Flavor) {
 	if !folderDeploymentOn(eng.StateDir, id) {
 		return
@@ -1340,7 +1504,7 @@ func (s *Registry) followFlavor(eng *engine.Engine, id string, target *provision
 	_ = state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
 		for _, d := range sf.ActiveDeployments() {
 			if d.VMID == id && (d.VMFlavor != target.ID || d.FlavorName != target.Name) {
-				d.VMFlavor, d.FlavorName, d.UpdatedAt = target.ID, target.Name, time.Now()
+				d.VMFlavor, d.FlavorName, d.UpdatedAt = target.ID, target.Name, clock.Now()
 			}
 		}
 		return nil

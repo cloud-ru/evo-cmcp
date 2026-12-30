@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package billing is a client for Cloud.ru billing/consumption (read-only).
@@ -22,10 +23,10 @@ import (
 	"strconv"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 // Documentation pages the hints point to.
@@ -111,6 +112,10 @@ func (c *Client) apiError(status int, body []byte) error {
 	return clierrors.CloudWithExtra("billing", status, msg, c.token)
 }
 
+// ErrNoAgreement is the error of a consumption call with neither an
+// agreement nor a project: a configuration problem, not an API error —
+// CONFIG_INVALID (exit 2) with what to set; it was API_ERROR, exit 5
+// (release audit, L-06).
 func ErrNoAgreement() error {
 	return clierrors.New(clierrors.CodeConfigInvalid,
 		i18n.T("neither a project nor a billing agreement is set (project_id, CLOUDRU_AGREEMENT_ID)",
@@ -181,6 +186,11 @@ func (c *Client) Consumption(ctx context.Context, startISO, endISO string) ([]ma
 		return nil, ErrNoAgreement()
 	}
 	var all []map[string]any
+	// Every page through internal/pager, with a bound: a server that sent
+	// the same next_page_token again looped forever and grew the list until
+	// the process ran out of memory (QA 20.10, QA-2). A repeated token is an
+	// error (pager.RepeatedToken), not the end of the list: the sum of a
+	// list read twice or cut short is a wrong amount of money.
 	more, err := pager.Upto(pager.MaxPages, func(pageToken string) (string, error) {
 		q := url.Values{}
 		if c.agreementID != "" {

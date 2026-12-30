@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -7,11 +8,11 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/cloud-ru/evo-cmcp/internal/compose"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/compose"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // composePath is the absolute path of a compose file, as a deployment
@@ -23,6 +24,11 @@ func composePath(file string) string {
 	return filepath.Clean(file)
 }
 
+// sameComposeFile reports whether the recorded path and the path of this
+// call name one file: as written, or as the files they name (os.SameFile:
+// through symbolic links, and in another case on a file system that does
+// not tell cases apart, as macOS and Windows by default) — the same file
+// under another name was refused as another project's (FB160-8).
 func sameComposeFile(recorded, path string) bool {
 	if recorded == path {
 		return true
@@ -32,6 +38,11 @@ func sameComposeFile(recorded, path string) bool {
 	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
+// composeRefusal refuses, before the question, a deploy of compose file
+// file to the VM of rec when rec runs another one (D62): an MCP server
+// started in one directory, an agent working on another project, and the
+// compose file of one sent to the VM of the other. nil when rec runs file,
+// or records no path (a record from before 1.6: composeUnknown warns).
 func composeRefusal(rec *state.DeploymentRecord, file string) error {
 	if rec == nil || rec.ComposePath == "" || sameComposeFile(rec.ComposePath, composePath(file)) {
 		return nil
@@ -56,20 +67,27 @@ func composeUnknown(rec *state.DeploymentRecord, file string) string {
 		rec.ID, composePath(file))
 }
 
+// OutsideDeployProject identifies an explicit project mismatch. A restricted
+// server also verifies membership before admitting a record (CheckDeployTarget).
+func (e *Engine) OutsideDeployProject(rec *state.DeploymentRecord) bool {
+	return rec != nil && rec.ProjectID != "" && e.Config.ProjectID != "" && rec.ProjectID != e.Config.ProjectID
+}
+
 func (e *Engine) composeCheck(rec *state.DeploymentRecord, file string) (string, error) {
 	return e.composeCheckTarget(rec, file, false)
 }
 
 func (e *Engine) composeCheckTarget(rec *state.DeploymentRecord, file string, fromPendingAttempt bool) (string, error) {
+	foreign := e.DeploymentView == nil && e.OutsideDeployProject(rec)
 	if err := composeRefusal(rec, file); err != nil {
-		if e.DeploymentView != nil {
+		if e.DeploymentView != nil || foreign {
 			return "", clerrors.New(clerrors.CodeUsage,
 				i18n.T("the deployment runs a different Compose file", "развёртывание использует другой Compose-файл"),
 				i18n.T("Ask the server operator to select the original Compose file.", "Попросите оператора сервера выбрать исходный Compose-файл."))
 		}
 		return "", err
 	}
-	if rec != nil && rec.ComposePath == "" {
+	if rec != nil && rec.ComposePath == "" && !foreign {
 		if fromPendingAttempt {
 			if e.DeploymentView != nil {
 				return i18n.T("The pending deploy receipt does not record its original Compose file. Confirm that the selected file is the intended project before deploying to this VM.",
@@ -88,6 +106,8 @@ func (e *Engine) composeCheckTarget(rec *state.DeploymentRecord, file string, fr
 	return "", nil
 }
 
+// ComposeCheckFor runs the D62 compose-file check against a specific deployment
+// record (including one reconstructed from a pending deploy attempt receipt).
 func (e *Engine) ComposeCheckFor(rec *state.DeploymentRecord, fromPendingAttempt bool) (string, error) {
 	return e.composeCheckTarget(rec, e.Config.ComposeFile, fromPendingAttempt)
 }

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -7,7 +8,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // ErrQuotasForbidden is the error of Engine.QuotaProbe for a key the
@@ -26,6 +27,9 @@ const (
 	QuotaNotMapped = "not_mapped"
 )
 
+// QuotaCheck is what a preview says of the project's quotas (D60): the
+// call may fail on one after the question, so the preview says it was not
+// checked and why, rather than say nothing.
 type QuotaCheck struct {
 	Checked bool   `json:"checked"`
 	Reason  string `json:"reason,omitempty"`

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -11,8 +12,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
 // Caller is a command of the CLI that calls an engine tool in its own
@@ -54,10 +55,15 @@ type Caller struct {
 	// when the answer has them (the preview of a new VM). Without a Gate
 	// the tool gates on confirmed=true.
 	Gate func(ctx context.Context, answer string, human *confirm.Preview) (bool, error)
-	Yes  bool
+	// Yes is consent given in advance (--yes; destroy --force): the call
+	// is the one MCP makes with confirmed=true (TestParity_YesEqualsConfirmed),
+	// whether or not the engine finds anything to ask about.
+	Yes bool
 	// DryRun is the command's --dry-run: nothing is locked or changed.
 	DryRun bool
-	JSON   bool
+	// JSON is the command's --json: machine output stays byte-for-byte identical
+	// to the underlying tool answer (TestParity_JSONEqualsTool).
+	JSON bool
 	// NonInteractive is deploy --non-interactive: never prompt, Ctrl-C
 	// included.
 	NonInteractive bool
@@ -78,7 +84,10 @@ type Caller struct {
 
 	// answeredYes is set when Gate answered yes (ask).
 	answeredYes bool
-	preConsent  func() error
+	// preConsent runs before Gate asks for consent when not in DryRun: a
+	// call whose intent directory is not writable is refused before the
+	// question (#2517).
+	preConsent func() error
 	// consent runs on a yes, before the engine writes anything: the gate
 	// writes the intent of the call there (engineGated). Its error refuses
 	// the call.
@@ -94,6 +103,8 @@ type Caller struct {
 	standaloneDeleteGens   map[string]uint64
 }
 
+// ask is Gate, noting a yes: the tools call it, never Gate itself, so the
+// journal knows the consent the engine's gate got (consented, FB140-1).
 func (c *Caller) ask(ctx context.Context, answer string, human *confirm.Preview) (bool, error) {
 	if c.preConsent != nil && !c.DryRun {
 		if err := c.preConsent(); err != nil {
@@ -170,6 +181,10 @@ func progressOf(ctx context.Context) (*output.Printer, bool) {
 	return silent, false
 }
 
+// logAndProgress is a printer of an engine's lines onto w (the log the
+// answer carries) and, when someone watches the call, onto its progress
+// (progressOf) as well: a wait of the engine says its state on both
+// surfaces (CLAUDE.md §6, axis 2).
 func logAndProgress(ctx context.Context, w io.Writer) *output.Printer {
 	// The buffer is plain text. Mirroring its raw bytes would corrupt a
 	// JSON stderr stream even when the progress printer suppresses steps.
@@ -179,6 +194,10 @@ func logAndProgress(ctx context.Context, w io.Writer) *output.Printer {
 	return bufferPrinter(w)
 }
 
+// bufferPrinter is a printer of an engine's lines onto w, which an answer
+// or a call's progress carries and no terminal shows: plain, so a wait
+// prints a line now and then instead of redrawing one with "\r" the model
+// reads in the answer (F9, agent runs of Grok on 1.6.0).
 func bufferPrinter(w io.Writer) *output.Printer {
 	return output.NewWithWriter(w, output.ModePlain, false)
 }

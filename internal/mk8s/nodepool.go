@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package mk8s
@@ -11,8 +12,8 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 // --- Node pool types (v3) ---
@@ -83,6 +84,9 @@ func (c *Client) ListNodePools(ctx context.Context, clusterID string) ([]map[str
 		return nil, errors.New(i18n.T("mk8s: node pools need a cluster ID", "mk8s: для списка пулов узлов требуется ID кластера"))
 	}
 	var out []map[string]any
+	// Only clusterId, no projectId: the request as the live API answered
+	// it (api-probe 17.10). A repeated token and more than maxAddonPages
+	// pages are errors (c.walk).
 	query := func() url.Values { return url.Values{"clusterId": {clusterID}} }
 	var progress pager.ItemProgress
 	err := c.walk(ctx, "/v3/nodePools", query, func(data []byte) (string, error) {

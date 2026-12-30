@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -8,6 +9,17 @@ import (
 	"strings"
 )
 
+// CLISpec is how a tool is presented in the CLI: its command, which of its
+// arguments are positional, how its flags are named, and how its answer is
+// shown. It is part of the tool's description, like its schema: the command
+// trees of internal/cli are built from it (docs/internal/cli-mcp-parity,
+// REQ-1). Every other argument of the schema becomes a flag with the type
+// from the schema.
+//
+// A tool has a Verb (its command) or None (no command, with the reason);
+// TestRegistry_EveryToolHasCLISpec keeps it so. Every tool has a command
+// (the parity plan, docs/internal/cli-mcp-parity/spec.md, gave the last
+// ones theirs in PR 5).
 type CLISpec struct {
 	// Group is the top-level command ("vm"); "" puts the command at the
 	// root (status, deploy).
@@ -24,7 +36,11 @@ type CLISpec struct {
 	// Rename maps a tool argument to its flag name, when the default
 	// (snake_case → kebab-case) clashes or reads badly.
 	Rename map[string]string
-	Omit   map[string]bool
+	// Omit are tool arguments that get no flag: an alias of a positional
+	// argument (pg get <cluster-id> beside the tool's id). With both, the
+	// flag won and the positional was lost: `pg delete A --id B` deleted B
+	// (QA 20.10, QA-1).
+	Omit map[string]bool
 	// Pairs are object arguments given as a repeatable key=value flag
 	// (--meta admin_password=…) instead of one JSON object.
 	Pairs map[string]bool
@@ -40,7 +56,12 @@ type CLISpec struct {
 	// that the secret stays out of argv and the shell history. The tool
 	// gets the same argument either way; one of the two flags, not both.
 	SecretFiles map[string]bool
-	Paths       map[string]bool
+	// Paths are tool arguments whose value is itself a path on this
+	// machine: the argument carries the path, and the tool opens the file
+	// itself (deploy plan --compose-file). Tab offers the shell's files
+	// there, as at Files (#718). The CLI's alone: not in the schema the
+	// agent reads. Not Files: an argument is in one of the two.
+	Paths map[string]bool
 	// Columns are the table columns of a list answer (default: picked from
 	// the rows).
 	Columns []string
@@ -88,7 +109,7 @@ var cliSpecs = map[string]CLISpec{
 	"backup_restore":  {Group: "backup", Verb: "restore", Args: []string{"backup_id"}},
 	"backup_delete":   {Group: "backup", Verb: "delete", Args: []string{"backup_id"}},
 	"disk_get":        {Group: "disk", Verb: "get", Args: []string{"disk_id"}},
-	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached_to"}},
+	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached", "attached_to", "servers"}},
 	"list_disk_types": {Group: "disk", Verb: "types"},
 	"disk_create":     {Group: "disk", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}},
 	"disk_attach":     {Group: "disk", Verb: "attach", Args: []string{"disk_id"}},
@@ -196,6 +217,8 @@ var cliSpecs = map[string]CLISpec{
 	"cert_private_key": {Group: "cert", Verb: "private-key", Args: []string{"certificate_id"}},
 	"cert_operation":   {Group: "cert", Verb: "operation", Args: []string{"operation_id"}},
 
+	// lb, tg: the command is the prefix of the tool's name, not its group
+	// (nlb, which --toolsets keeps): owner's decision Q4.
 	"lb_list":      {Group: "lb", Verb: "list"},
 	"lb_get":       {Group: "lb", Verb: "get", Args: []string{"id"}},
 	"lb_create":    {Group: "lb", Verb: "create", Args: []string{"name"}},
@@ -256,6 +279,8 @@ var cliSpecs = map[string]CLISpec{
 	"org_quotas":           {Group: "org", Verb: "quotas", Rename: map[string]string{"project_id": "project-id"}},
 	"iam_service_accounts": {Group: "iam", Verb: "service-accounts", Rename: map[string]string{"project_id": "project-id"}},
 
+	// metrics: the command is the prefix of the tool's name, not its group
+	// (monitoring, which --toolsets keeps): owner's decision Q4.
 	"metrics_history": {Group: "metrics", Verb: "history", Args: []string{"match"}, Render: "metric-series"},
 	"metrics_scrape":  {Group: "metrics", Verb: "scrape", Args: []string{"match?"}, Render: "exposition"},
 
@@ -265,14 +290,24 @@ var cliSpecs = map[string]CLISpec{
 	"stack_status":  {Group: "stack", Verb: "status", Args: []string{"job_id"}},
 	"stack_destroy": {Group: "stack", Verb: "destroy", Args: []string{"job_id"}},
 
-	"deploy":       {Verb: "deploy"},
-	"status":       {Verb: "status"},
-	"logs":         {Verb: "logs"},
-	"list_images":  {Verb: "list-images"},
-	"whoami":       {Verb: "whoami"},
-	"agent_skill":  {Group: "agent", Verb: "skill"},
-	"doctor":       {Verb: "doctor"},
-	"history":      {Verb: "history"},
+	// The engine commands (spec REQ-4, REQ-11): commands of v1.0 that keep
+	// their help and flags and call these tools; internal/cli builds them
+	// by hand (engineCommands), the trees do not. evo history (D43) is one
+	// too: a command at the root, as evo doctor, which a tree has none of. evo list-images is the
+	// command of list_images: hidden and deprecated (evo image list) until
+	// v2.0.
+	"deploy":      {Verb: "deploy"},
+	"status":      {Verb: "status"},
+	"logs":        {Verb: "logs"},
+	"list_images": {Verb: "list-images"},
+	"whoami":      {Verb: "whoami"},
+	"agent_skill": {Group: "agent", Verb: "skill"},
+	"doctor":      {Verb: "doctor"},
+	"history":     {Verb: "history"},
+	// The deploy wizard and the records: subcommands of the engine command
+	// evo deploy, which is a command with an action of its own and a group
+	// at once (spec.md R7): 'evo deploy' deploys, 'evo deploy plan' plans.
+	// The trees add them to evo deploy instead of a second root deploy.
 	"deploy_plan":  {Group: "deploy", Verb: "plan", Rename: map[string]string{"image_metadata": "meta", "ports": "port"}, Pairs: map[string]bool{"image_metadata": true}, Paths: map[string]bool{"compose_file": true}},
 	"deploy_apply": {Group: "deploy", Verb: "apply", Args: []string{"plan_id"}},
 	"list":         {Group: "deploy", Verb: "list", Columns: []string{"id", "vm_name", "vm_ip", "status", "flavor_name", "created_at"}},
@@ -292,10 +327,13 @@ var cliSpecs = map[string]CLISpec{
 // depend on the complete declaration table that registers the validator.
 const dnsRecordsVerb = "records"
 
-func cliCommand(tool string) string {
-	spec, ok := commandOf(tool)
-	if !ok {
-		return tool
+// cliCommand is the command of the CLI that runs tool («evo disk attach»):
+// what a Russian text of the CLI names where the English one names the
+// tool (D6, #1834). A tool with no command is named as it is.
+func (t Tool) cliCommand() string {
+	spec := t.Decl.CLI
+	if spec.Verb == "" && spec.Group == "" {
+		return t.Name
 	}
 	return strings.Join(slices.DeleteFunc([]string{"evo", spec.Group, spec.Verb}, func(s string) bool { return s == "" }), " ")
 }

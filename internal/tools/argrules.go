@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -11,16 +12,22 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/s3"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/s3"
 )
 
 // Checks of arguments the handlers make before the preview and before the
 // cloud (QA 20.10): a value the API would refuse, or worse take, is USAGE
 // with the argument named.
 
+// aliasArg reads an argument that has an alias (pg_get id / cluster_id).
+// Both given and different was the id silently: `evo pg delete A --id B`
+// deleted B (QA-1). Given is as in oneOfArgs: " " and the alias was the
+// alias, and pg_delete sent DELETE for it (break r4, R4-11). A value of
+// only spaces is named first: id=" " cluster_id=a is "empty value id",
+// not "id and cluster_id disagree" (release audit, REL-10).
 func aliasArg(args map[string]any, name, alias string) (string, error) {
 	if err := blankArgs(args, name, alias); err != nil {
 		return "", err
@@ -75,6 +82,12 @@ func blankArgs(args map[string]any, keys ...string) error {
 	return nil
 }
 
+// portsArg reads a list of ports: a JSON array of integers (or of strings
+// holding one), or a comma-separated string. An element that is not a
+// whole number, or a port outside 1-65535, is USAGE naming the element:
+// "8000-8010" was dropped without a word, 0 and 70000 went to the API
+// (QA-3). A range is not taken: a security group rule of open_ports and
+// deploy_apply opens one port. A port given twice is kept once.
 func portsArg(arg string, v any) ([]int, error) {
 	var elems []any
 	switch t := v.(type) {
@@ -141,6 +154,9 @@ func badPortsArg(arg string, e any) error {
 			"Порт — целое число 1–65535, например [80, 443]; диапазоны (8000-8010) не принимаются: перечислите порты."))
 }
 
+// dateArg parses a YYYY-MM-DD argument. "2026-13-45", "yesterday" and a
+// timestamp went to the billing API as they were and the answer was 0
+// (QA-5).
 func dateArg(key, v string) (time.Time, error) {
 	t, err := time.Parse("2006-01-02", v)
 	if err != nil {
@@ -173,6 +189,11 @@ func periodArgs(start, end string) (time.Time, time.Time, error) {
 // maxPlainNameLen bounds a name no documented rule covers.
 const maxPlainNameLen = 255
 
+// plainName refuses only names that are wrong whatever the service's rule:
+// empty once trimmed, spaces at either end, control characters, longer
+// than 255 characters. The specifications of VPC, Managed PostgreSQL and
+// Secret Manager give no rule for the name (QA-15); a stricter one would
+// be made up.
 func plainName(kind, arg, name string) error {
 	why, bad := provision.NameDefect(name, maxPlainNameLen)
 	if !bad {

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package secretsent
@@ -138,6 +139,8 @@ func validateYAMLNode(root *yaml.Node) (int, YAMLProblem) {
 	return sz, prob
 }
 
+// RedactedMask replaces exact occurrences of secret values passed to helm or
+// kubectl when those values appear in the command's output (#2465).
 const RedactedMask = "[redacted]"
 
 type helmStats struct {
@@ -146,6 +149,11 @@ type helmStats struct {
 	urlScanSteps  int
 }
 
+// HelmValues extracts secret scalar values and URL userinfo passwords from
+// k8s_helm's values YAML, --set overrides and URLs such as repo_url and chart
+// (#2465). It shares the credential-key rules with HTTP result redaction
+// (Fields, NonSecretFields, PairSecret) and additionally extracts the password
+// part of any scheme://[user]:pass@host URL under any key.
 func HelmValues(values string, sets []string, urls ...string) []string {
 	vals, _ := helmValuesWithStats(values, sets, urls...)
 	return vals
@@ -290,6 +298,12 @@ var benignOutputFormats = map[string]bool{
 	"custom-columns": true, "custom-columns-file": true,
 }
 
+// KubectlValues extracts secret scalar values and URL userinfo passwords from
+// kubectl arguments (--from-literal, --env, --set, --set-string,
+// --docker-password, "set env" after any flags, URLs with userinfo, and
+// unknown command words or custom -o expressions).
+// Unlike HelmValues, kubectl arguments do not split values on commas or braces:
+// everything after the first '=' is taken whole (#2465).
 func KubectlValues(fields []string) []string {
 	c := newValCollector()
 	var posWords []string

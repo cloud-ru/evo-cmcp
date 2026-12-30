@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -12,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // createdVMLookupTimeout bounds FindCreatedVM: it runs after a failed or
@@ -123,6 +124,10 @@ func MatchCreatedVM(vms []*VM, projectID, name string, since time.Time, descript
 	return found
 }
 
+// MadeSince reports whether vm was made after since, by its created_time,
+// with createdVMClockSkew for the clocks of evo and the cloud: the one rule
+// of «this call (or plan) made it» (FindCreatedVM; deploy_apply, D73). A VM
+// without a created_time is not taken for one.
 func MadeSince(vm *VM, since time.Time) bool {
 	return vm != nil && !vm.CreatedAt.IsZero() && !since.IsZero() && vm.CreatedAt.After(since.Add(-createdVMClockSkew))
 }

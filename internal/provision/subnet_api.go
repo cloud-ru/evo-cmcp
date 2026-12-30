@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -10,6 +11,13 @@ import (
 	"net/http"
 )
 
+// CreateSubnetRequest mirrors POST /api/v1/subnets
+// (PublicSubnetCreateRequest, additionalProperties: false; the project is
+// in the body, the spec has no project_id query here). subnet_address is
+// the network with its mask; prefix_length is the size of a network the
+// platform picks, and the two together are refused with 422 «Either
+// subnet_address or prefix_length should be submitted, not both»
+// (cloud-e2e run 150): evo sends the CIDR alone.
 type CreateSubnetRequest struct {
 	Name               string   `json:"name"`
 	ProjectID          string   `json:"project_id"`

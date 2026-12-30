@@ -1,6 +1,19 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package iamadmin reads the Cloud.ru Administration API (IAM,
+// https://iam.api.cloud.ru, iam-gw-public.yaml): the permissions of a
+// subject on a resource — the roles of the key that whoami and doctor name
+// (A0-1, A0-2, release plan 1.8) — and the access keys of a service
+// account, for the key's term (A0-3) — and the requests of evo login (B-3):
+// evaluate, the service account, its role and its key (login.go).
+//
+// What it returns is a whitelist: each type names the fields evo uses, and
+// nothing else of an answer goes on («Риск», R-43). Answers are read
+// in both spellings: the spec's camelCase and the live API's snake_case
+// (register IAM-2). A list is read to its end or fails, never cut short,
+// and at most MaxPages pages of it are read.
 package iamadmin
 
 import (
@@ -16,15 +29,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 const defaultBaseURL = "https://iam.api.cloud.ru"
 
+// MaxPages bounds every list of the client: IAM lists of one project or
+// one service account are short, and a list past the bound fails rather
+// than be read for long («Риск», conclusion 22).
 const MaxPages = 20
 
 // Client reads the Administration API with the token of tp.
@@ -64,6 +80,9 @@ func (c *Client) Permissions(ctx context.Context, resourceID, subjectID string) 
 	})
 }
 
+// AccessKey is an access key of a service account, without its secret:
+// the answer of the list carries the secret, AccessKey has no field for it
+// («Риск», R-43).
 type AccessKey struct {
 	ID, KeyID, ExpiredAt string
 }
@@ -263,6 +282,9 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 	}
 	u := c.base + path
 	if len(q) > 0 {
+		// A space goes as %20, not «+»: IAM reads «+» in the query as
+		// itself, and a filter of two parts «a=1 AND b=2» was refused
+		// (audit of 06.11, B-5, 2 of 2). A «+» of a value is %2B already.
 		u += "?" + strings.ReplaceAll(q.Encode(), "+", "%20")
 	}
 	var rd io.Reader

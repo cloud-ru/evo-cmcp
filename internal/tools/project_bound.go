@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -14,22 +15,39 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/stack"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/stack"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
+
+// The resources a project-bound registry (SetProjectBound: evo mcp
+// --allow-project, H9) acts on by id. The factory refuses an engine for a
+// project outside --allow-project, and so every call that names its project
+// (project_id) or works in the server's. A resource addressed by its id is
+// another matter: GET /v1/clusters/{id} carries no project, and with a key
+// of the organization it reads, changes or deletes the cluster of any
+// project the key sees (release audit 1.2, REL12-3). So every argument that
+// names a resource by id is declared here (Decl.IDArgs), and a bound registry
+// checks, before the handler runs, that the resource is in an allowed
+// project: its kind (ownerKind) finds the project, and the factory decides
+// whether it is allowed. An argument that needs no check says why. Without
+// SetProjectBound nothing here runs: no request, no answer changes.
 
 // ownerKind is a kind of resource addressed by id, and how to tell the
 // project that owns one.
 type ownerKind struct {
 	// what names the kind in messages ("PostgreSQL cluster").
-	what   string
+	what string
+	// byName: a value that is not a UUID is a name, which the handler
+	// finds in the server's project (vm_get takes a VM's name in vm_id):
+	// it addresses nothing by id, so the check passes it; a UUID must be
+	// one of the project's (FB121-2).
 	byName bool
 	// listTool lists the resources of the project (the hint of a refusal).
 	listTool string
@@ -48,9 +66,10 @@ type ownerKind struct {
 // idArg is an argument that names a resource by id: the kind whose owner a
 // bound registry checks, or, with no kind, why it needs no check.
 type idArg struct {
-	name string
-	kind *ownerKind
-	why  string
+	vmSelector vmSelectorMode
+	name       string
+	kind       *ownerKind
+	why        string
 	// listTool names the list tool where ids for this argument come from when
 	// kind is nil (for example, whyListed resolved directly by the handler).
 	listTool string
@@ -59,7 +78,12 @@ type idArg struct {
 	// project of this resource (namedProject).
 	target bool
 	// ids reads the argument; nil reads it as one string.
-	ids   func(args map[string]any) []string
+	ids func(args map[string]any) []string
+	// party resolves the argument the way the tool's handler does (a name
+	// or an address to the id of the resource): the change acts on that
+	// resource, and the record of the call names it (intent.Intent.Parties)
+	// — the same arguments on another resource are another call (R-101).
+	// nil for an argument that is an id already or names no participant.
 	party func(ctx context.Context, r *Registry, ref string) (id string, err error)
 }
 
@@ -75,6 +99,7 @@ const (
 		"the items that list read; it reaches no API as an id"
 	whyInProject = "the request carries the project (projectId in the query), and the API looks the resource up in that project"
 	whyInParent  = "a part of the resource the call's other id argument names (checked): the API addresses it inside that resource"
+	// whyContinued: D102.
 	whyContinued = "the VM the next step of a call goes on with (continuedVM): the call only reads it by id, to refuse when it is gone; " +
 		"what the call writes lands in its own project, as without the argument"
 	whyContainerImage = "a container image reference (registry/name:tag) the app pulls, not a Cloud.ru resource id"
@@ -98,9 +123,9 @@ func targetIDs(args map[string]any) []string {
 
 // targetArgs are the arguments of the tool that name the resource its
 // write lands in (idArg.target).
-func targetArgs(tool string) []idArg {
+func (d Decl) targetArgs() []idArg {
 	var out []idArg
-	for _, a := range decls[tool].IDArgs {
+	for _, a := range d.IDArgs {
 		if a.target {
 			out = append(out, a)
 		}
@@ -120,9 +145,9 @@ func (a idArg) values(args map[string]any) []string {
 }
 
 // checkedIDArgs are the arguments of the tool a bound registry checks.
-func checkedIDArgs(tool string) []idArg {
+func (d Decl) checkedIDArgs() []idArg {
 	var out []idArg
-	for _, a := range decls[tool].IDArgs {
+	for _, a := range d.IDArgs {
 		if a.kind != nil {
 			out = append(out, a)
 		}
@@ -134,7 +159,7 @@ type callProjectKey struct{}
 type admittedTargetKey struct{ tool string }
 
 // admittedTarget identifies the primary argument independently of auxiliary IDs.
-type admittedTarget struct{ argument, id string }
+type admittedTarget struct{ argument, id, dnsZone string }
 
 func (t admittedTarget) matches(record string) bool {
 	arg, id, ok := strings.Cut(record, "=")
@@ -193,17 +218,35 @@ func (r *Registry) admitStoredProject(id string) bool {
 	return err == nil
 }
 
+type projectAdmission string
+
+const (
+	projectByHandler   projectAdmission = "handler"
+	projectRequired    projectAdmission = "required"
+	projectFromJob     projectAdmission = "job"
+	projectFromParent  projectAdmission = "parent"
+	projectDeployState projectAdmission = "deploy_state"
+)
+
+type vmSelectorMode string
+
+const (
+	vmUUID          vmSelectorMode = "uuid"
+	vmOptionalUUID  vmSelectorMode = "optional_uuid"
+	vmNameInProject vmSelectorMode = "project_name"
+)
+
+// ExternalTarget asks the engine factory for the project only. The gateway
+// resolves the selected token source separately after catalog admission.
+const ExternalTarget = "ExternalTarget"
+
 func (r *Registry) admitCall(t Tool, next Handler) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		id := stringArg(args, "project_id")
-		if t.Name == "org_quotas" || t.Name == "iam_service_accounts" {
+		if t.Decl.Admission == projectByHandler {
 			return next(ctx, args)
 		}
-		planID := stringArg(args, "base_plan_id")
-		if t.Name == "deploy_apply" {
-			planID = stringArg(args, "plan_id")
-		}
-		if planID != "" && (t.Name == "deploy_apply" || t.Name == "deploy_plan") {
+		if planID := stringArg(args, t.Decl.PlanArg); t.Decl.PlanArg != "" && planID != "" {
 			plan, err := r.loadCallPlan(t.Name, planID, id, callerOf(ctx) != nil)
 			if err != nil {
 				return errResult(err), true
@@ -211,7 +254,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			id = projectscope.Canonical(plan.ProjectID)
 			ctx = context.WithValue(ctx, admittedPlanKey{}, plan)
 		}
-		if jobID := stringArg(args, "job_id"); jobID != "" && (t.Name == "stack_status" || t.Name == "stack_apply" || t.Name == "stack_destroy") {
+		if jobID := stringArg(args, "job_id"); jobID != "" && t.Decl.Admission == projectFromJob {
 			job, err := r.loadJob(jobID)
 			if err != nil {
 				return errResult(err), true
@@ -219,28 +262,41 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			id = projectscope.Canonical(job.ProjectID)
 			ctx = context.WithValue(ctx, admittedJobKey{}, job)
 		}
-		if id != "" || t.Decl.Project || t.Mutating || t.Name == "stack_plan" {
+		if id != "" || t.Decl.Project || t.Mutating || t.Decl.Admission == projectRequired {
 			if r.newEngine == nil {
+				// A file or environment credential has no Cloud.ru engine.
+				// Still require an explicit, admitted project before preflight.
+				if op := t.Decl.Op; op != nil && op.Keyless() && projectscope.IsUUID(id) && r.admitRecordProject(id) {
+					return next(withCallProject(ctx, id), args)
+				}
 				return errResult(clierrors.ProjectRequired()), true
 			}
 			var overrides map[string]any
 			if id != "" {
 				overrides = map[string]any{"ProjectID": id}
-			} else if (t.Name == "vpc_route_create" || t.Name == "dns_record_create") && callProject(ctx) == "" && r.projects.First() != "" {
+			} else if t.Decl.Admission == projectFromParent && callProject(ctx) == "" && r.projects.First() != "" {
 				// The parent determines where the write lands. Use permitted
 				// credentials for its ownership lookup even without a default.
 				overrides = map[string]any{"ProjectID": r.projects.First()}
 			}
-			eng, err := r.engineFor(ctx, overrides)
+			if t.Decl.External && !t.Decl.Embedded {
+				if overrides == nil {
+					overrides = map[string]any{}
+				}
+				overrides[ExternalTarget] = true
+			}
+			eng, err := r.resolveProject(ctx, overrides, t.Decl.External && t.Decl.Project)
 			if err != nil {
 				return errResult(err), true
 			}
-			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != id) {
+			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != projectscope.Canonical(id)) {
 				return errResult(clierrors.ProjectRequired()), true
 			}
-			callAuthPinOf(ctx).setEngineIfEmpty(eng)
+			if !t.Decl.External || t.Decl.Embedded {
+				callAuthPinOf(ctx).setEngineIfEmpty(eng)
+			}
 			ctx = withCallProject(ctx, eng.Config.ProjectID)
-			if t.Name == "deploy" {
+			if t.Decl.Admission == projectDeployState {
 				// Check the local target before resolving image IDs or opening an intent.
 				sf, err := state.Read(state.DefaultPath(eng.StateDir))
 				if err != nil {
@@ -265,7 +321,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 // bound, the handler runs as it is. A tool with nothing to check or
 // remember keeps its handler.
 func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
-	checks := checkedIDArgs(t.Name)
+	checks := t.Decl.checkedIDArgs()
 	if len(checks) == 0 && !t.Mutating {
 		return next
 	}
@@ -281,7 +337,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 			}
 			for _, id := range ids {
 				c.verified = ""
-				if networkCreate(t.Name) && a.target {
+				if t.Decl.NetworkCreate && a.target {
 					id = projectscope.Canonical(id)
 				}
 				if a.target && a.kind.byName && !looksUUID(id) {
@@ -294,11 +350,10 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 					}
 					id = vm.ID
 				}
-				if ((t.Name == "vpc_route_create" && a.name == "next_hop_vm_id") ||
-					((t.Name == "tg_create" || t.Name == "backup_create") && a.kind == kindVM && strings.TrimSpace(id) != "")) && !isUUID(id) {
+				if (a.vmSelector == vmUUID || a.vmSelector == vmOptionalUUID && strings.TrimSpace(id) != "") && !isUUID(id) {
 					return errResult(notInProject(a.kind, id)), true
 				}
-				if err := c.checkArgument(ctx, t.Name, a, id); err != nil {
+				if err := c.checkArgument(ctx, t.Decl, a, id); err != nil {
 					return errResult(err), true
 				}
 				if job, ok := ctx.Value(admittedJobKey{}).(*stack.Job); ok && c.verified != "" && !sameCallProject(ctx, job.ProjectID, c.verified) {
@@ -306,11 +361,16 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 				}
 				if a.target && c.primary == "" {
 					c.primary = projectscope.Canonical(c.verified)
+					// Shared images pass the read check without an owner.
+					// They cannot be the target of a write.
+					if c.primary == "" && a.kind == kindImage {
+						return errResult(notInProject(a.kind, id)), true
+					}
 					if c.primary == "" {
 						return errResult(c.admit(a.kind, id, "")), true
 					}
-					ctx = context.WithValue(ctx, admittedTargetKey{t.Name}, admittedTarget{argument: a.name, id: id})
-					if t.Name == "vpc_route_create" {
+					ctx = context.WithValue(ctx, admittedTargetKey{t.Name}, admittedTarget{argument: a.name, id: id, dnsZone: c.dnsZone})
+					if t.Decl.Admission == projectFromParent {
 						ctx = withCallProject(ctx, c.primary)
 						c.eng = nil // resolve the next hop in the VPC's project
 					}
@@ -351,7 +411,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 					r.ops.remember(t.Group, opID)
 				}
 			}
-		} else if isErr && (t.Name == "dns_record_delete" || t.Name == "vpc_route_delete") {
+		} else if isErr && t.Decl.RememberPendingOp {
 			// A cancelled wait can return the accepted operation even when
 			// the deleted resource was originally created outside evo.
 			own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
@@ -369,13 +429,13 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 
 // DNS has project-scoped zone lists. Check only allowed collections, and
 // propagate an incomplete read rather than treating it as proof of absence.
-func (c *ownerCall) checkArgument(ctx context.Context, tool string, a idArg, id string) error {
-	if tool == "vm_get" && a.kind == kindVM && !isUUID(id) {
+func (c *ownerCall) checkArgument(ctx context.Context, d Decl, a idArg, id string) error {
+	if a.vmSelector == vmNameInProject && !isUUID(id) {
 		// vm_get validated the selector in checkVMGetArgs and resolves any
 		// non-UUID as a VM name within the call's project (handleVMGet).
 		return nil
 	}
-	if tool != "dns_record_create" || a.kind != kindDNSZone || !c.r.projects.Bound() {
+	if d.Admission != projectFromParent || a.kind != kindDNSZone || !c.r.projects.Bound() {
 		return a.kind.check(ctx, c, a.kind, id)
 	}
 	for _, project := range c.r.projects.IDs() {
@@ -401,6 +461,7 @@ type ownerCall struct {
 	pin        *callAuthPin
 	verified   string
 	primary    string
+	dnsZone    string // parent proved by the project's zone list for a DNS record
 	admittedOp *admittedK8sOperation
 }
 
@@ -468,6 +529,8 @@ func (c *ownerCall) admit(k *ownerKind, id, project string) error {
 		if stderrors.Is(err, ErrProjectNotAllowed) {
 			return notInProject(k, id)
 		}
+		// A broken setup (a profile, no key) is that, not "no such
+		// resource" (audit Fable 1.2.1, FB121-5).
 		return err
 	} else if eng == nil || projectscope.Canonical(eng.Config.ProjectID) != project {
 		return clierrors.ProjectRequired()
@@ -482,6 +545,9 @@ func (c *ownerCall) admit(k *ownerKind, id, project string) error {
 // of another project, or gone — one answer for both, NOT_FOUND as the API
 // gives for one that is gone, naming no project.
 func notInProject(k *ownerKind, id string) error {
+	// One answer for both a resource of another project and one that is
+	// gone (D26, H9 б): naming both reasons keeps an agent from hunting
+	// for another server when the resource was deleted (G130-16).
 	return clierrors.New(clierrors.CodeNotFound,
 		i18n.Tf("%s %s is deleted or not in the projects of this server (--allow-project); nothing was done",
 			"%s %s удалён или не в проектах этого сервера (--allow-project); ничего не сделано", k.what, id),
@@ -753,7 +819,10 @@ func dnsZoneOwnerKind() *ownerKind {
 }
 
 var (
-	kindVM     = vmOwnerKind()
+	kindVM = vmOwnerKind()
+	// A backup's card names its project (project_id): the preview of its
+	// change names the project of a backup of another one, and evo doctor
+	// reads a cut delete by id (FB19I-20).
 	kindBackup = byProjectField("backup", "backup_list", func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
 		eng, err := c.engine(ctx)
 		if err != nil {
@@ -878,6 +947,7 @@ var (
 			if !slices.Contains(zones, zone) {
 				return notInProject(k, id)
 			}
+			c.dnsZone = zone
 			c.verified, err = c.project(ctx)
 			return err
 		},
@@ -932,6 +1002,8 @@ var (
 	// of the cluster. A pool that names no cluster, or whose cluster is
 	// not read, is refused — never passed unchecked.
 	kindK8sNodePool = &ownerKind{what: "node pool", listTool: "k8s_nodepools", project: nodePoolProject,
+		// The pool by id: evo doctor checks a cut k8s_nodepool_delete with
+		// it (FB19I-20).
 		card: func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
 			cli, _, _, err := c.r.k8sClient(ctx)
 			if err != nil {

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package deployplan
@@ -16,18 +17,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/floatingip"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // DefaultPollTimeout is how long Apply waits for the VM to run when the
@@ -73,9 +74,11 @@ type ApplyResult struct {
 	LostFloatingIP string               `json:"lost_floating_ip,omitempty"`
 	FIPReceipt     state.LostFloatingIP `json:"-"` // the attempt that was lost or recovered
 	SSH            string               `json:"ssh,omitempty"`
-	VMStatus       string               `json:"vm_status,omitempty"`
-	ElapsedSec     int                  `json:"elapsed_sec"`
-	Note           string               `json:"note,omitempty"`
+	// VMStatus is the VM's state when the apply stopped waiting for it
+	// (Status "creating", D69).
+	VMStatus   string `json:"vm_status,omitempty"`
+	ElapsedSec int    `json:"elapsed_sec"`
+	Note       string `json:"note,omitempty"`
 	// FIPNote is the localized diagnostic of the floating IP step alone, kept
 	// separate from English-only adopt/SSH/port notes so localized error
 	// answers never interpolate English prose.
@@ -232,6 +235,14 @@ func (p *Progress) done(msg string) {
 	}
 }
 
+// ApplyWithOptions executes a resolved plan, waiting at most pollTimeout for
+// the VM to run (CLOUDRU_TIMEOUT through the engine's timings; zero means
+// the default), and shows it on show. until, when set, ends every wait of
+// the apply (the budget of an MCP call or wait=false, D69): a VM still
+// being made then is Status "creating", with VMStatus, for a repeat of the
+// same plan to finish. It is idempotent: if a VM with the plan's name
+// already exists, it adopts that VM instead of creating a duplicate.
+// opts supplies optional caller-managed access delivery and lifecycle hooks.
 func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan, pollTimeout time.Duration, until time.Time, show *Progress, opts ApplyOptions) (*ApplyResult, error) {
 	if pollTimeout <= 0 {
 		pollTimeout = DefaultPollTimeout
@@ -280,7 +291,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		// as it is, with the address it already has — a new floating IP on it
 		// would only be billed.
 		switch existing.Status {
-		case "", "running", "active", "creating", "building", "starting", "pending":
+		case "", "running", "active", "creating", "building", "rebuilding", "starting", "pending":
 			show.step(i18n.Tf("Adopting VM %s: it already exists…", "Беру ВМ %s: она уже есть…", plan.VM.Name))
 			res, err := finishApply(ctx, cloud, plan, existing, start, pollTimeout, opts, until, show, note)
 			if res != nil {
@@ -393,12 +404,17 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// --- Idempotency: adopt an existing VM with the same name ---
 	existing, lookErr := findVMByName(ctx, cloud, plan.ProjectID, plan.VM.Name)
 	if lookErr != nil {
+		// Unknown is not "absent": creating now could make a second
+		// billed VM next to one a lost answer already created (QA H5).
 		if opts.CLI {
 			return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry evo deploy apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите evo deploy apply"), plan.VM.Name, lookErr)
 		}
 		return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry deploy_apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите evo deploy apply"), plan.VM.Name, lookErr)
 	}
 	if existing != nil && !ownVM(plan, existing) {
+		// Someone else's VM with the plan's name: never adopted (D73) — it
+		// would get a billed floating IP, the plan's ports and a record
+		// that destroy deletes it by.
 		return nil, &ForeignVMError{ID: existing.ID, Name: existing.Name, Status: existing.Status}
 	}
 	if existing != nil {
@@ -483,7 +499,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	sensitiveVals := collectSensitiveValues(password, opts.SensitiveValues, meta, plan)
 
 	show.step(i18n.Tf("Creating VM %s…", "Создаю ВМ %s…", plan.VM.Name))
-	createStart := time.Now()
+	createStart := clock.Now()
 	if opts.OnCreateSent != nil {
 		opts.OnCreateSent()
 	}
@@ -1014,12 +1030,21 @@ poll:
 	}, nil
 }
 
+// FIPLookupInterval spaces reads during reservation recovery and while
+// waiting for the attachment to finish. Tests (here and in the
+// packages that drive deploy_apply) shorten it: a literal second made a
+// case of the fault matrix wait two of them («Процесс · 1.9 (3)», #1759).
 var FIPLookupInterval = time.Second
 
 // SSHPortWait bounds the wait for port 22 after the VM runs. Tests (here and
 // in the packages that drive deploy_apply) shorten it.
 var SSHPortWait = 120 * time.Second
 
+// DialSSH is the one check of port 22 the wait makes: a TCP connect from
+// the machine evo runs on to addr within timeout, closed at once. A test replaces it,
+// so that no test connects to a network outside its own process: a
+// documentation address that a proxy or a VPN answers made a test of the
+// branch «no answer» fail (#1707).
 var DialSSH = func(_ context.Context, addr string, timeout time.Duration) error {
 	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
@@ -1042,6 +1067,10 @@ const (
 	portSilent
 )
 
+// waitForSSHPort polls TCP port 22 on ip until it accepts a connection or the
+// timeout elapses. Returns true if the port became reachable, else what the
+// last check saw. It says the port's state on show when it changes, as seen
+// from the machine evo runs on (CLAUDE.md §6, axis 2).
 func waitForSSHPort(ctx context.Context, ip string, timeout time.Duration, show *Progress) (bool, portState) {
 	deadline := time.Now().Add(timeout)
 	last := portUnchecked
@@ -1076,6 +1105,10 @@ func waitForSSHPort(ctx context.Context, ip string, timeout time.Duration, show 
 	return false, last
 }
 
+// sshUnreachedNote is the note of an apply whose wait ended with port 22
+// not open: the fact the check saw and where from, not a cause it did not
+// see — no answer comes from a VM still booting and from a rule that drops
+// the packets alike (#1707).
 func sshUnreachedNote(ip string, waited time.Duration, state portState) string {
 	switch state {
 	case portUnchecked:
@@ -2100,6 +2133,8 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// the interface. A free one of the name is an orphan of an earlier VM,
 	// not this VM's public IP.
 	own := FloatingIPMatch(vmID, initialBinding.IfaceIDs...)
+	// One an earlier apply asked for with no answer, listed now, is taken:
+	// not a second create (D107).
 	var x *provision.FloatingIP
 	var fips []*provision.FloatingIP
 	var listErr error
@@ -2413,6 +2448,10 @@ func AdoptableVM(plan *Plan, vm *provision.VM) bool {
 	return ownVM(plan, vm)
 }
 
+// ownVM reports whether vm, which has the plan's name, is the plan's to
+// adopt (D73): the folder's state records it, it was made after the plan
+// (a lost answer of its create), or the plan's persisted continuation binding
+// proves this folder's evo created that exact VM UUID for this plan.
 func ownVM(plan *Plan, vm *provision.VM) bool {
 	if plan == nil || vm == nil {
 		return false
@@ -2454,6 +2493,8 @@ func planConfirmsVM(plan *Plan, vm *provision.VM) bool {
 	return true
 }
 
+// ForeignVMError refuses a plan whose VM name another VM has, one the
+// folder did not make (D73): its id goes into the answer (existing_id).
 type ForeignVMError struct {
 	ID, Name, Status string
 }

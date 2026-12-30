@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -7,10 +8,10 @@ import (
 	"context"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // refKind is what a reference argument names: its kind in both languages
@@ -22,6 +23,13 @@ var (
 	refSecurityGroup = refKind{"security group", "группа безопасности", "list_security_groups"}
 )
 
+// refByName is the id a reference argument names (D57): a value of the UUID
+// form, or an id of items, is an id, returned as it is; any other value is
+// a name, matched without regard to case in items, the project's list read
+// for the call (fresh, never the cache of Tab). One item of the name — its
+// id; two — USAGE naming their ids; none — the value as it is: the handler
+// refuses it with its own reason, as before D57 (CONFIG_INVALID «not in the
+// project», D54's NOT_FOUND).
 func refByName[T any](items []T, ref string, id, name func(T) string, kind refKind) (string, error) {
 	if ref == "" || looksUUID(ref) {
 		return ref, nil
@@ -49,6 +57,7 @@ func refByName[T any](items []T, ref string, id, name func(T) string, kind refKi
 		i18n.Tf("Name it by its id (%s).", "Укажите её по id (%s).", kind.list))
 }
 
+// subnetRef is the subnet a subnet argument names, by id or by name (D57).
 func subnetRef(ctx context.Context, eng *engine.Engine, ref string) (string, error) {
 	if ref == "" || looksUUID(ref) {
 		return ref, nil
@@ -61,6 +70,8 @@ func subnetRef(ctx context.Context, eng *engine.Engine, ref string) (string, err
 	return refByName(subs, ref, func(s *provision.Subnet) string { return s.ID }, func(s *provision.Subnet) string { return s.Name }, refSubnet)
 }
 
+// securityGroupRef is the group a security-group argument names, by id or by
+// name (D57).
 func securityGroupRef(ctx context.Context, eng *engine.Engine, ref string) (string, error) {
 	if ref == "" || looksUUID(ref) {
 		return ref, nil
@@ -70,19 +81,22 @@ func securityGroupRef(ctx context.Context, eng *engine.Engine, ref string) (stri
 		if clierrors.Reason(err) == clierrors.CodeAPIError {
 			return "", err
 		}
+		// As the value was before D57: the handler's.
 		return ref, nil
 	}
 	return refByName(sgs, ref, func(g *provision.SecurityGroup) string { return g.ID }, func(g *provision.SecurityGroup) string { return g.Name }, refSecurityGroup)
 }
 
+// nameRef is an argument of a tool that names a resource by id or by name
+// (D57).
 type nameRef struct {
 	arg  string
 	kind refKind
 }
 
 // takesName: the argument of the tool is in Decl.RefArgs.
-func takesName(tool, arg string) bool {
-	for _, ra := range decls[tool].RefArgs {
+func (d Decl) takesName(arg string) bool {
+	for _, ra := range d.RefArgs {
 		if ra.arg == arg {
 			return true
 		}

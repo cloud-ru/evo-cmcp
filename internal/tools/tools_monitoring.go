@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,9 +11,10 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/monitoring"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/monitoring"
 )
 
 // monitoringClient builds an authenticated Service Monitoring client.
@@ -28,6 +30,10 @@ func (s *Registry) monitoringClient(ctx context.Context) (*monitoring.Client, er
 	return monitoring.New(tok.Value, eng.Config.ProjectID, ""), nil
 }
 
+// parseSince turns a "since" arg into a duration: a Go duration (30m, 1h,
+// 1h30m), whole days (1d), or a plain number of minutes; empty is 1h.
+// Anything else is an error: since=2d silently became 1h, as did any
+// value time.ParseDuration does not know (release audit, L-14).
 func parseSince(arg string) (time.Duration, error) {
 	arg = strings.TrimSpace(arg)
 	if arg == "" {
@@ -46,6 +52,9 @@ func parseSince(arg string) (time.Duration, error) {
 	return 0, errors.New(i18n.T("since: the value is not a duration: use 30m, 1h, 6h, 1d or a number of minutes", "since: значение — не длительность: укажите 30m, 1h, 6h, 1d или число минут"))
 }
 
+// metricsMaxWindow is the longest window export_metrics answers: since=48h
+// is a 400 "can't be longer than 24 hours" (release audit, L-14; the
+// description promised 7 days).
 const metricsMaxWindow = 24 * time.Hour
 
 func (s *Registry) handleMetricsHistory(ctx context.Context, args map[string]any) (string, bool) {
@@ -66,7 +75,7 @@ func (s *Registry) handleMetricsHistory(ctx context.Context, args map[string]any
 	if err != nil {
 		return errResult(err), true
 	}
-	end := time.Now()
+	end := clock.Now()
 	start := end.Add(-since)
 	series, err := cli.ExportMetrics(ctx, match, start.UnixMilli(), end.UnixMilli())
 	if err != nil {

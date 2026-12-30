@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package sizer
@@ -7,8 +8,8 @@ import (
 	"math"
 	"slices"
 
-	"github.com/cloud-ru/evo-cmcp/internal/compose"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/compose"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 const headroomFactor = 1.3 // 30% headroom

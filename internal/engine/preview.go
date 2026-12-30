@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -11,16 +12,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/floatingip"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // costNote goes next to a rate-card price shown before an operation
@@ -438,6 +439,11 @@ func rulePreview(sf *state.File, ids []string, labeled []sgrules.Planned) ([]des
 	deleting := false
 	for _, p := range append(sgrules.Plan(sf, ids...), labeled...) {
 		label := sgrules.Label(p.Rule.Port)
+		if p.ManualCheck != "" {
+			res = append(res, destroyResource{Type: "security_group_rule", ID: p.Rule.ID, Address: p.Rule.Port, Action: "keep", Note: p.ManualCheck})
+			lines = append(lines, label+": "+p.ManualCheck)
+			continue
+		}
 		if p.KeptFor != "" {
 			note := i18n.T("still needed by deployment ", "нужно развёртыванию ") + strconv.Quote(p.KeptFor)
 			res = append(res, destroyResource{Type: "security_group_rule", ID: p.Rule.ID, Address: p.Rule.Port, Action: "keep", Note: note})
@@ -712,6 +718,9 @@ func madeAt(vm *provision.VM) time.Time {
 	return vm.CreatedAt
 }
 
+// projectText names the project in a preview and where it comes from: with
+// a key that sees several projects, the person approving must see which one
+// is changed and why that one (QA P6; like 'aws configure list').
 func projectText(id, from string) string {
 	if id == "" {
 		return i18n.T("(not set)", "(не задан)")

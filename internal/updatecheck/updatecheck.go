@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package updatecheck checks the latest stable release tag of cloud-ru/evo-cmcp
@@ -25,10 +26,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/product"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/product"
 )
 
 const (
@@ -449,6 +450,8 @@ func FormatCLI(n Notice) string {
 	)
 }
 
+// FormatMCPInstruction formats the fixed English-only instruction suffix for
+// MCP initialize responses (D6).
 func FormatMCPInstruction(n Notice) string {
 	if !n.Available {
 		return ""

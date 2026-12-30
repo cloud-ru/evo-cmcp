@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
 
 import (
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // unfinishedStatuses are the statuses deploy leaves a record in while it
@@ -14,6 +15,10 @@ import (
 // set up over SSH — Docker, the upload, compose up (deploying).
 var unfinishedStatuses = map[string]bool{"creating": true, "provisioned": true, "deploying": true}
 
+// DeployUnfinishedError is the answer of logs and verify for a deployment
+// deploy has not finished (D76): the VM may not take the key yet, and the
+// service is not up by design, so neither SSH nor the probe says anything
+// true of it. The way on is deploy (axis 2, D69), not a fix of SSH.
 type DeployUnfinishedError struct {
 	Status string
 	err    *clerrors.CLIError
@@ -22,6 +27,9 @@ type DeployUnfinishedError struct {
 func (e *DeployUnfinishedError) Error() string { return e.err.Error() }
 func (e *DeployUnfinishedError) Unwrap() error { return e.err }
 
+// deployUnfinished is the DeployUnfinishedError of the deployment rec when
+// deploy has not finished it, else nil. Its way on is the record's own
+// (wayOn, D82).
 func deployUnfinished(rec *state.DeploymentRecord) error {
 	if rec == nil || !unfinishedStatuses[rec.Status] {
 		return nil
@@ -40,6 +48,14 @@ func deployUnfinished(rec *state.DeploymentRecord) error {
 	}}
 }
 
+// wayOn is the step that goes on with the unfinished deployment rec (D82;
+// «Риск», conclusion 10): the tool, its arguments, and the hint that says
+// it. One consent, as D69's step: confirmed — only for a record deploy
+// began that knows the source its ports were opened from (R-36: the
+// repeat opens the missing ones from it, not wider), and for a record of
+// deploy_apply with its plan (R-35). A record whose way on evo cannot tell
+// — provision's, deploy_apply's without a plan, one with neither a source
+// nor a compose file — gets no tool, and the hint says why.
 func wayOn(rec *state.DeploymentRecord) (string, map[string]any, string) {
 	switch {
 	case rec.Source == state.SourceDeployApply && rec.PlanID != "":
@@ -48,6 +64,8 @@ func wayOn(rec *state.DeploymentRecord) (string, map[string]any, string) {
 				"Вызовите deploy_apply ещё раз с plan_id %s: он возьмёт ВМ плана и продолжит. status покажет, докуда дошло.", rec.PlanID)
 	case rec.Source == "" && rec.ComposePath != "":
 		args := map[string]any{"compose_file": rec.ComposePath}
+		// The consent goes on for the file it was given for: another file
+		// now is asked again («Риск», R-38).
 		if rec.ComposeHash != "" {
 			args["compose_hash"] = rec.ComposeHash
 		}

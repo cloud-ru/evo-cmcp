@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package deployplan
@@ -10,15 +11,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -83,6 +83,9 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 	// handler defaults it to the agent's deploy key). p.SSHKey == "" means no
 	// key — fall back to a generated password.
 
+	// --- Zone ---
+	// The caller fills p.Zone from the call or the configured region; with
+	// neither the plan says which zone it took (release audit, A-002).
 	if p.Zone == "" {
 		warnings = append(warnings, "no zone given and no region configured: planning in ru.AZ-2 (pass zone, or set region in the profile or .evo.yaml)")
 	}
@@ -108,6 +111,9 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("list flavors: %w", "список flavor: %w"), err)
 	}
+	// The flavor of the zone (D67; Fable, FB160-17): a flavor the call
+	// names out of the zone is refused before the plan is written, the
+	// automatic pick is among the zone's.
 	flavor, fwarn, err := selectFlavor(provision.FlavorsInZone(flavors, zone.ID, zone.Name), p)
 	if err != nil {
 		if f := flavorNamed(flavors, p.Flavor); f != nil {
@@ -195,6 +201,8 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 		warnings = append(warnings, w)
 	}
 
+	// --- Floating IP: evo's own, created at apply. A free FIP of the user
+	// is not taken over — destroy releases the deployment's FIP (QA r3 R9).
 	wantFIP := p.ExternalIP
 	attachFIPID := ""
 
@@ -227,7 +235,7 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 		Disk:   DiskSpec{SizeGB: diskGB, Type: diskName, TypeID: diskID},
 	}
 
-	now := time.Now()
+	now := clock.Now()
 	plan := &Plan{
 		PlanID:    newPlanID(),
 		CreatedAt: now,

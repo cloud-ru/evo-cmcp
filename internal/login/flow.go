@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package login
@@ -17,14 +18,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/iamadmin"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/iamadmin"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 // Audience is whom the key is for: the person (account evo) or an agent
@@ -45,6 +46,8 @@ func (a Audience) account() string {
 	return "evo"
 }
 
+// Terms are the terms of a key the consent offers, in days; DefaultTerm is
+// the one chosen unless the person picks another (contract B-1, section 1).
 var Terms = []int{7, 30, 90}
 
 // DefaultTerm is the term chosen by default.
@@ -53,11 +56,18 @@ const DefaultTerm = 30
 // Choice is what the flags of evo login, or the terminal, choose before the
 // page: the page offers it chosen; an empty field leaves it to the page.
 type Choice struct {
-	Project                  string
-	For                      Audience
-	Days                     int
+	Project string
+	For     Audience
+	Days    int
+	// Preselect is the project the page offers checked, by id: the one of
+	// the profile or of CLOUDRU_PROJECT_ID (R-48); PreselectFrom names
+	// that source on the page and in the terminal. --project filters the
+	// list instead and wins.
 	Preselect, PreselectFrom string
-	PreselectEnv             bool
+	// PreselectEnv: the preselected project is CLOUDRU_PROJECT_ID; only
+	// then the page names the source (R-48, conclusion 27); the terminal
+	// names it always.
+	PreselectEnv bool
 }
 
 // Store is where the key goes: the profile of an audience, the key it holds
@@ -69,6 +79,8 @@ type Store interface {
 	Save(Audience, Saved) error
 }
 
+// Previous is the key the profile holds now: replaced by the new one, it
+// is deleted after the new one is kept (R-25: by its id, never by a name).
 type Previous struct {
 	ServiceAccountID, AccessKeyID, KeyID string
 }
@@ -110,6 +122,9 @@ type Result struct {
 	KeyExpiresAt               time.Time
 }
 
+// The steps a refusal names in details "step", with "http_status" when an
+// answer of Cloud.ru made it (the owner's decision, #981: the live runs of
+// B-5 are read by them). Never a token or a code.
 const (
 	stepDiscovery  = "discovery"
 	stepLock       = "lock"
@@ -230,9 +245,14 @@ type project struct {
 // session is one evo login: its secrets, what the person chose and what it
 // made, for the rollback.
 type session struct {
+	// intentDone ends the intent of the key (№ 37) with the line of its
+	// outcome in the journal of changes (D43); nil without one.
 	intentDone func(out history.Outcome, keep bool)
 	// undoLeft: the rollback could not remove what this login made.
-	undoLeft   bool
+	undoLeft bool
+	// keyUnknown: the issue of the key failed with an outcome the cloud
+	// did not say (intent.OutcomeUnknown) — the key may be in the cloud
+	// with no id evo knows, so its intent stays (FB180-3).
 	keyUnknown bool
 	cfg        Config
 	choice     Choice
@@ -245,12 +265,14 @@ type session struct {
 	// lock is the one login of this computer, while this one runs.
 	lock *loginLock
 
+	// consent is the token of the consent page (R-47): made with the page,
+	// never printed; /grant and /cancel take it with the state.
 	state, nonce, verifier, redirect, consent string
 	disc                                      Discovery
 	human                                     string // the person's access token, in memory only
 	who                                       person
 	projects                                  []project
-	unchecked                                 string
+	unchecked                                 string          // why the right is not confirmed (U-9, R-49)
 	catalog                                   map[string]bool // the IAM catalog of actions, read after a false
 	catalogUnread                             string          // why the catalog could not be read, once
 	roleIDs                                   map[string]string
@@ -633,6 +655,10 @@ func stopRolePreview(ctx context.Context, err error) bool {
 	return status == 0 || status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
+// uncheck takes an error of evaluate as no answer, not a refusal («Риск»,
+// U-9): the names of the actions are a hypothesis until the probe, and a
+// wrong one must not refuse everyone. The terminal and the page say the
+// right is not checked. An interruption stays one.
 func (s *session) uncheck(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
@@ -650,6 +676,11 @@ func (s *session) uncheckFor(reason string) {
 	}
 }
 
+// deniedForReal reports whether evaluate's false for action is a «no
+// right» («Риск», R-49): only when the IAM catalog names the action. An
+// action the catalog lacks, or a catalog evo could not read, makes the
+// false «not confirmed» (U-9): the first write answers. The catalog is
+// read only after a false, once a login.
 func (s *session) deniedForReal(ctx context.Context, action string) bool {
 	if s.catalog == nil {
 		// Read once a login, a failure too: an empty catalog marked unread.
@@ -695,6 +726,8 @@ func (s *session) preselectDenied() bool {
 	return false
 }
 
+// tellPreselect names in the terminal the project the page offers checked
+// and where it came from, or why it is not checked (R-48).
 func (s *session) tellPreselect() {
 	if s.choice.Preselect == "" {
 		return
@@ -725,6 +758,10 @@ type accessKeysReadError struct {
 func (e accessKeysReadError) Error() string { return e.err.Error() }
 func (e accessKeysReadError) Unwrap() error { return e.err }
 
+// forbidden is a 403 of the platform at a write as what it is, «no right
+// in the project» (AUTH_FAILED, «Риск», R-49): the right evaluate did not
+// confirm is refused here. A specialized pre-write AccessKeys read failure
+// and any other error stay as they are.
 func forbidden(err error, project string) error {
 	var keysErr accessKeysReadError
 	if errors.As(err, &keysErr) {
@@ -736,6 +773,14 @@ func forbidden(err error, project string) error {
 	return clierrors.Wrap(clierrors.CodeAuthFailed, eForbidden(project), eNoRightHint(), err)
 }
 
+// refused keeps a refusal of the platform other than 403, 409 and 429 in
+// the platform's own words, with a hint that a retry alone meets it again
+// (R-55: evo holds no limits of its own, IAM names them). The hint advises
+// no delete: what evo did not make may be a cluster's (R-56).
+//
+// Every refusal of the platform at a write says first what Cloud.ru did not
+// do, its own words follow in the same line («Риск», conclusion 35.3);
+// «the same refusal» is said of a 4xx only, anything else may pass.
 func refused(err error, what, hint string) error {
 	var ce *clierrors.CLIError
 	if err == nil || errors.As(err, &ce) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -762,6 +807,8 @@ func noRightIn(ps []project) error {
 	return clierrors.New(clierrors.CodeAuthFailed, eNoRightAny(len(ps)), eNoRightHint())
 }
 
+// noRight is the refusal of a person who may not make the access: AUTH_FAILED
+// before any write (contract B-1, step 12).
 func noRight(projectName string) error {
 	return clierrors.New(clierrors.CodeAuthFailed, eNoRight(projectName), eNoRightHint())
 }
@@ -844,6 +891,12 @@ type plan struct {
 	previewKeyUntil     time.Time
 }
 
+// planFor checks the chosen access before the question (axis 1 of the
+// contract): the right asked again for this project, and the account by its
+// name. No limit of accounts or keys is checked here: none is known — «10
+// accounts» (#563) was refuted live (acceptance C2.1, 06.11: 20 and 18) —
+// and IAM's refusal at the write is the answer, with what this login made
+// undone (R-44).
 func (s *session) planFor(ctx context.Context, p project, aud Audience, days int) (plan, error) {
 	pl := plan{p: p, aud: aud, days: days, profile: s.store.Profile(aud), previous: s.store.Previous(aud),
 		term: keyTermUntil(s.cfg.Now(), days)}
@@ -883,6 +936,9 @@ func (s *session) planFor(ctx context.Context, p project, aud Audience, days int
 	return pl, nil
 }
 
+// grant makes the planned access (steps 14–19), the key last; a failure
+// after a write undoes what this login made, newest first (R-44). say tells
+// each step done, in the terminal; nil on the page.
 func (s *session) grant(ctx context.Context, pl plan, say func(string)) (Result, error) {
 	if say == nil {
 		say = func(string) {}
@@ -891,6 +947,11 @@ func (s *session) grant(ctx context.Context, pl plan, say func(string)) (Result,
 	if err != nil && len(s.made) > 0 {
 		err = s.rollback(ctx, err)
 	}
+	// Alive to here, the login knows what it left and says it: the
+	// intent goes. Killed between the key and here, it stays (№ 37); so it
+	// does when the answer to the key was lost (FB180-3): the key may be
+	// there, and evo doctor and the next run name it — its line in the
+	// journal is unknown. A login that failed undid what it made (R-44).
 	if s.intentDone != nil {
 		s.intentDone(loginOutcome(err, s.keyUnknown, s.undoLeft), s.keyUnknown)
 		s.intentDone = nil
@@ -898,6 +959,10 @@ func (s *session) grant(ctx context.Context, pl plan, say func(string)) (Result,
 	return res, err
 }
 
+// loginOutcome is the line of the journal of changes a login ends with:
+// created; error — refused, and what it made undone (R-44); unknown when
+// the key's answer was lost (FB180-3) or the undo left what it could not
+// remove — the account or the key may be in the cloud.
 func loginOutcome(err error, keyUnknown, undoLeft bool) history.Outcome {
 	switch {
 	case keyUnknown || (err != nil && undoLeft):
@@ -918,6 +983,10 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 	now := s.cfg.Now()
 	desc := fmt.Sprintf("evo login, %s, %s", s.who.Login, now.UTC().Format("2006-01-02"))
 
+	// The intent, before the first write: a login killed after its key and
+	// before the profile leaves a key no profile holds, and the next run
+	// names it, as a cut paid create (R-59; findings ledger 1.8, № 37). Not
+	// written, it is a local error, nothing sent (intent.Begin).
 	if dir := s.cfg.IntentDir; dir != "" {
 		done, err := intent.Begin(dir, intent.Intent{Tool: "login", Name: aud.account(), ProjectID: p.ID,
 			Surface: "cli", PID: os.Getpid(), StartedAt: now, Note: tKilledLogin(aud.account(), p.Name, now)})
@@ -984,6 +1053,7 @@ func (s *session) make(ctx context.Context, pl plan, say func(string)) (Result, 
 	}
 	say(tStepKeyCheck())
 
+	// 18. The profile, at once (R-44); then the previous key goes.
 	if err := s.store.Save(aud, Saved{KeyID: key.KeyID, Secret: key.Secret, ProjectID: p.ID, CustomerID: p.Customer,
 		ServiceAccountID: sa, ServiceAccountName: aud.account(), AccessKeyID: key.ID, Role: auth.LoginRoleName, Login: s.who.Login,
 		KeyExpiresAt: res.KeyExpiresAt, LoginAt: now}); err != nil {
@@ -1252,6 +1322,12 @@ func (s *session) checkKey(ctx context.Context, key iamadmin.NewKey) error {
 	return nil
 }
 
+// rollback deletes what this login made, newest first, with the person's
+// token. What it could not delete is named, with the way: the console. The
+// cause's step and status stay in the details.
+// keyOutcomeUnknown is the error of a key whose issue has no known
+// outcome: its reason stays the one of refusal, its words say the key may
+// be in the cloud, not that none was issued, and where to look (FB180-3).
 func keyOutcomeUnknown(refusal, err error, account string, at time.Time) error {
 	code := clierrors.Reason(refusal)
 	if !clierrors.IsCode(code) {

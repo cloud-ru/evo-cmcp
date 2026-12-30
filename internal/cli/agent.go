@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -18,16 +19,23 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/cloud-ru/evo-cmcp/internal/agentconf"
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/login"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/agentconf"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/login"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
+
+// evo agent connects evo to an AI agent (docs/internal/agent-setup/spec.md):
+// setup writes the evo MCP server into the configuration of the agent's
+// MCP client, skill prints the rules of evo for the agent. Both are local
+// commands: they write or print files of the user's machine, which an MCP
+// server has no business doing.
 
 func newAgentCmd() *cobra.Command {
 	cmd := asGroup(&cobra.Command{
@@ -48,9 +56,10 @@ func newAgentSkillCmd() *cobra.Command {
 code 3 and the field approval mean, --dry-run before a change, which answers
 are text or untrusted, the tool groups. The rules are built from the tool
 registry of this binary; docs/agent-skill.md is the same text. With --json:
-{"skill": "<the text>"}. --read-only gives the rules of an agent that changes
-nothing, through the CLI too: those 'evo agent setup --read-only --skill'
-writes.
+{"skill": "<the text>"}. --read-only gives the same rules as 'evo agent setup
+--read-only --skill'. They forbid changes even when running evo in a terminal.
+With --group, --read-only limits built-in gateway cards to reads.
+Other group cards remain complete.
 
 'evo agent setup --skill' puts them where the client reads them.`,
 			`Печатает правила работы с evo для ИИ-агента в виде SKILL.md: всегда --json,
@@ -58,8 +67,10 @@ writes.
 ответы — текст или недоверенные данные, группы инструментов. Правила
 собираются из реестра инструментов этого бинаря; docs/agent-skill.md — тот же
 текст. Текст английский: его читает агент. С --json: {"skill": "<текст>"}.
---read-only — правила агента, который ничего не меняет, в том числе через
-CLI: их пишет 'evo agent setup --read-only --skill'.
+--read-only даёт те же правила, что и 'evo agent setup --read-only --skill'.
+Они запрещают изменения и через консольную утилиту. Вместе с --group
+флаг --read-only оставляет в карточках встроенного шлюза только чтения.
+Остальные карточки выводятся целиком.
 
 'evo agent setup --skill' кладёт их туда, где их читает клиент.`),
 		Example: `  evo agent skill
@@ -69,7 +80,12 @@ CLI: их пишет 'evo agent setup --read-only --skill'.
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			text := agentSkill(cmd.Root(), readOnly)
 			if cmd.Flags().Changed("group") {
-				if readOnly {
+				if readOnly && gateway.IsEmbedded(group) {
+					// Built-in gateway cards share the MCP read-only view.
+					restrictModuleCards(registryOf(cmd), false)
+				} else if readOnly {
+					// Older groups keep the complete terminal card and its
+					// warning for compatibility (release audit rc.1, A19-25).
 					printWarnings(cmdPrinter(cmd), []string{i18n.T(
 						"--read-only does not apply to --group: the card lists every tool of the group; a read-only agent calls only the ones that change nothing",
 						"--read-only не действует вместе с --group: в карточке все инструменты группы; агент только для чтения вызывает лишь те, что ничего не меняют")})
@@ -78,6 +94,10 @@ CLI: их пишет 'evo agent setup --read-only --skill'.
 				// MCP server gives it — with the commands, for a terminal.
 				answer, err := callEngineTool(cmd, "agent_skill", map[string]any{"group": group}, &tools.Caller{})
 				if err != nil {
+					var ce *clerrors.CLIError
+					if stderrors.As(err, &ce) && ce.Code == clerrors.CodeUsage {
+						return moduleLookupError(cmd, ce.Message, ce.Hint)
+					}
 					return err
 				}
 				if cmdPrinter(cmd).IsJSON() {
@@ -94,9 +114,11 @@ CLI: их пишет 'evo agent setup --read-only --skill'.
 	}
 	cmd.Flags().StringVar(&group, "group", "", i18n.T("Print the card of a tool group instead: its tools, commands, where ids come from, what deletes what a create makes",
 		"Напечатать карточку группы инструментов: инструменты, команды, откуда id, чем удаляется созданное"))
-	cmd.Flags().BoolVar(&readOnly, "read-only", false, i18n.T("The rules of an agent that changes nothing in the cloud, through the CLI too",
-		"Правила агента, который ничего не меняет в облаке, в том числе через CLI"))
-	_ = cmd.RegisterFlagCompletionFunc("group", cobra.FixedCompletions(tools.Groups(), cobra.ShellCompDirectiveNoFileComp))
+	cmd.Flags().BoolVar(&readOnly, "read-only", false, i18n.T("Forbid the agent to change the cloud even when running evo in a terminal",
+		"Правила агента, который ничего не меняет в облаке, в том числе через консольную утилиту"))
+	_ = cmd.RegisterFlagCompletionFunc("group", func(cmd *cobra.Command, _ []string, _ string) ([]cobra.Completion, cobra.ShellCompDirective) {
+		return registryOf(cmd).Groups(), cobra.ShellCompDirectiveNoFileComp
+	})
 	return engineCmd(cmd, "agent_skill")
 }
 
@@ -130,7 +152,15 @@ func newAgentSetupCmd() *cobra.Command {
   evo agent setup --client gigaagent
   evo agent setup --client vscode --http http://127.0.0.1:8080/mcp
   evo agent setup --print json`,
-		Args: noArgs,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("modules") || cmd.Flags().Changed("module-token-source") {
+				return clerrors.New(clerrors.CodeUsage,
+					i18n.T("In 1.11 'evo agent setup' does not add --modules or --module-token-source automatically",
+						"В версии 1.11 'evo agent setup' не добавляет --modules и --module-token-source автоматически"),
+					i18n.T("See the .mcp.json example in docs/mcp.md.", "Пример .mcp.json приведён в docs/mcp.md."))
+			}
+			return noArgs(cmd, args)
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.readOnlySet = cmd.Flags().Changed("read-only")
 			return runAgentSetup(cmd, o)
@@ -142,6 +172,7 @@ func newAgentSetupCmd() *cobra.Command {
 		"Чьи настройки: project (текущий каталог; по умолчанию) или user (домашний каталог; по умолчанию у codex)"))
 	f.StringSliceVar(&o.toolsets, "toolsets", defaultToolsets, i18n.T("Tool groups the agent sees (comma-separated; all: every group; see 'evo tools list')",
 		"Группы инструментов, которые видит агент (через запятую; all — все; группы — в 'evo tools list')"))
+	noEmptyValue(f, "toolsets")
 	f.BoolVar(&o.readOnly, "read-only", false, i18n.T("Run the server with --read-only: no change in the cloud, no secret (default for gigaagent)",
 		"Запускать сервер с --read-only: без изменений в облаке и без секретов (у gigaagent — по умолчанию)"))
 	f.StringVar(&o.httpURL, "http", "", i18n.T("Reach a running 'evo mcp --http' server at this URL instead of starting evo (e.g. http://127.0.0.1:8080/mcp)",
@@ -192,8 +223,8 @@ needs --yes (else exit code 3), --dry-run only shows the diff. An evo entry
 that differs from this one is replaced only with --force (else exit code 1);
 a broken file is left alone (exit code 2, with the line). The write is atomic
 and keeps the file's mode; a new file gets 0600. The Cloud.ru key is not
-written: the server takes it from the profile of 'evo configure' (exit code 2
-when there is no key at all).
+written: the server takes it from the profile of 'evo configure'. Without a
+key, --dry-run shows a warning and writing a local server entry exits with code 2.
 
 Clients and their files (--scope project, the default; --scope user, the
 default for codex):
@@ -218,8 +249,9 @@ array) that your client expects.
 The agent sees the groups %s
 unless --toolsets says otherwise (all: every group). --read-only, the default
 for gigaagent, makes the server refuse every change and secret, and the rules
-of --skill forbid a change through the CLI too; the server is all it bounds:
-an agent nobody watches also needs a key with a viewer role only. --http URL connects the client to a running 'evo mcp --http'
+of --skill forbid changes even when running evo in a terminal. The flag limits
+only the server. An agent nobody watches also needs a key with a viewer role
+only. --http URL connects the client to a running 'evo mcp --http'
 server; the file names $%s instead of holding the token.
 
 --skill also writes the rules of evo for the agent ('evo agent skill'):
@@ -235,7 +267,8 @@ leaves the client's evo entry as it is (a server set up with other toolsets).`,
 которая отличается от этой, заменяется только с --force (иначе код 1); битый
 файл не трогается (код 2, с номером строки). Запись атомарная и сохраняет права
 файла; новый файл — с правами 0600. Ключ Cloud.ru в файл не пишется: сервер
-берёт его из профиля 'evo configure' (код 2, если ключа нет совсем).
+берёт его из профиля 'evo configure'. Без ключа --dry-run выводит предупреждение,
+а запись настроек локального сервера завершается с кодом 2.
 
 Клиенты и их файлы (--scope project — по умолчанию; --scope user — по
 умолчанию у codex):
@@ -260,8 +293,8 @@ mcpServers.<имя> ({"command": "evo", "args": [...]}), а --print toml —
 Агент видит группы %s,
 если --toolsets не задаёт другие (all — все группы).
 --read-only (у gigaagent — по умолчанию): сервер отклоняет любые изменения и
-секреты, а правила --skill запрещают изменения и через CLI; ограничивает он
-только сервер: агенту без присмотра нужен ещё ключ только с ролью
+секреты, а правила --skill запрещают изменения и через консольную утилиту.
+Флаг ограничивает только сервер. Агенту без присмотра нужен ключ только с ролью
 наблюдателя. --http URL подключает клиент к запущенному
 серверу 'evo mcp --http'; в файле — ссылка на $%s, а не сам токен.
 
@@ -301,6 +334,11 @@ type agentServer struct {
 
 // server checks the server options against the client.
 func (o agentSetupOptions) server(c agentClient) (agentServer, error) {
+	if o.httpURL != "" {
+		if err := checkHTTPGroups(o.toolsets); err != nil {
+			return agentServer{}, err
+		}
+	}
 	groups, err := tools.ParseToolsets(o.toolsets)
 	if err != nil {
 		return agentServer{}, clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
@@ -477,6 +515,8 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 	}
 	printer := cmdPrinter(cmd)
 	if !o.skillOnly {
+		// Before the diff and its question: the person sees which key the
+		// agent gets while it can still be changed (R-72).
 		if w := agentProfileWarning(); w != "" {
 			printer.Warning(w)
 		}
@@ -517,14 +557,18 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 		return err
 	}
 	if srv.spec.url == "" && !o.skillOnly {
-		// The client starts evo here, with this machine's key: without one
-		// every tool call would fail. --skill-only writes no entry.
+		// A preview needs no key. The local server that the client starts
+		// does, so require one before writing the entry.
 		cfg, err := resolveConfig(printer, map[string]any{})
 		if err != nil {
 			return err
 		}
 		if cfg.KeyID == "" || cfg.Secret == "" {
-			return auth.ErrNoCredentials()
+			if !flagDryRun {
+				return auth.ErrNoCredentials()
+			}
+			printer.Warning(i18n.T("No Cloud.ru key is configured. Run 'evo configure' before writing the settings or starting the client.",
+				"Ключ Cloud.ru ещё не настроен. Выполните 'evo configure' перед записью настроек или запуском клиента."))
 		}
 	}
 	entry, placeholder := c.entry(srv.spec)
@@ -537,7 +581,7 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 		return err
 	}
 	defer root.Close()
-	targets, err := c.targets(root, scope, entry, rules, srv.readOnly, srv.toolsets)
+	targets, err := c.targets(root, scope, entry, rules, srv)
 	if err != nil {
 		return err
 	}
@@ -775,7 +819,21 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 	return true, nil
 }
 
-func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry, rules *cobra.Command, readOnly bool, toolsets []string) ([]agentTarget, error) {
+// restrictModuleCards applies the server's gateway policy to local cards.
+// Over HTTP no modules are served, over read-only stdio only reads are.
+func restrictModuleCards(reg *tools.Registry, http bool) {
+	reg.SetServed(func(name string) bool {
+		tool, ok := reg.Lookup(name)
+		return ok && (!tool.Decl.External || !http && !tools.AlwaysNeedsConsent(tool))
+	})
+}
+
+// targets are the files to write: the client's configuration and, given
+// the command tree to build them from, its rules — those of a read-only
+// agent for a read-only server — and, where the rules are a skill of their
+// own, the cards of the groups the agent sees (toolsets; nil: every group)
+// in cards/ next to it (#515, layer B).
+func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry, rules *cobra.Command, srv agentServer) ([]agentTarget, error) {
 	path, shadowed, altGuard, err := c.files()[scope].paths(root)
 	if err != nil {
 		return nil, err
@@ -812,6 +870,13 @@ func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry,
 	if path, err = sf.path(); err != nil {
 		return nil, err
 	}
+	// Match the server's module view in both the rules and the cards.
+	readOnly, toolsets := srv.readOnly, srv.toolsets
+	reg, cardFor := registryOf(rules), tools.GroupCard
+	if readOnly || srv.spec.url != "" {
+		restrictModuleCards(reg, srv.spec.url != "")
+		cardFor = reg.GroupCard
+	}
 	merge := func(old []byte) (agentconf.Result, error) {
 		return agentconf.Section(old, agentSkillBody(rules, readOnly))
 	}
@@ -825,10 +890,11 @@ func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry,
 		return out, nil
 	}
 	if toolsets == nil {
-		toolsets = tools.Groups()
+		toolsets = reg.Groups()
 	}
 	for _, g := range toolsets {
-		card, ok := tools.GroupCard(g)
+		// Setup writes only built-in groups. It never persists module settings.
+		card, ok := cardFor(g)
 		if !ok {
 			continue
 		}
@@ -1021,6 +1087,11 @@ func (ch agentChange) write() error {
 	return writeAgentFile(dir, ch.path, ch.result.Data, writePerm)
 }
 
+// pathEvoWarning is the warning about the evo the client starts from its
+// PATH, on this machine ("" when it is this evo): none there, or another
+// binary — an older evo from install.sh ahead of this one would serve the
+// agent silently (live check of #217, 23.10). The client's PATH may differ
+// from this shell's; this one is what can be checked.
 func pathEvoWarning() string {
 	found, err := exec.LookPath(evoCommand)
 	if err != nil {
@@ -1052,8 +1123,7 @@ func agentHints(p *output.Printer, c agentClient, s agentServer, placeholder boo
 		}
 	}
 	if s.readOnly {
-		p.Warning(i18n.T("--read-only bounds only the MCP server: an agent with a terminal can change the cloud with the evo CLI and the same key; for an agent nobody watches, give its profile a key whose service account has only a viewer role",
-			"--read-only ограничивает только сервер MCP: агент с терминалом может изменить облако через evo CLI с тем же ключом; агенту без присмотра дайте профиль с ключом сервисного аккаунта, у которого только роль наблюдателя"))
+		p.Warning(strings.ReplaceAll(i18n.T(readOnlyWarningEN, readOnlyWarningRU), "\n", " "))
 	}
 	if s.spec.url != "" {
 		server := append(append(append([]string{"evo"}, profileArgs()...), "mcp", "--http", listenAddress(s.spec.url)), s.serverFlags()...)
@@ -1120,6 +1190,9 @@ func listenAddress(endpoint string) string {
 	return "<host:port>"
 }
 
+// loginKeyWarning warns that the key evo login made for the profile may
+// delete: its role is the project administrator (release plan 1.8, B-3);
+// "" for any other key.
 func loginKeyWarning(profile string, creds config.Credentials) string {
 	if creds.Login == nil {
 		return ""
@@ -1127,6 +1200,11 @@ func loginKeyWarning(profile string, creds config.Credentials) string {
 	return login.TAgentKeyWarning(profile)
 }
 
+// agentProfileWarning says which profile a setup without --profile (and
+// without CLOUDRU_PROFILE) connects, when the profile agent holds a key
+// evo login made for an agent; "" otherwise. The default stays the
+// default profile (R-72, «Риск», conclusion 79: a hidden choice of the
+// profile was refused).
 func agentProfileWarning() string {
 	name, explicit := config.ProfileName(flagProfile)
 	if explicit || name == agentProfile {
@@ -1138,6 +1216,11 @@ func agentProfileWarning() string {
 	return login.TAgentProfileNotChosen(name, agentProfile)
 }
 
+// agentFileError is a file of the client the system did not let evo read
+// or write: CONFIG_INVALID naming the file, not a raw error with exit 1
+// (D88, № 87; «Риск», conclusion 37). Any other error — one with a code of
+// its own, the file the client rewrote while the person read the diff —
+// keeps what it is.
 func agentFileError(path string, err error) error {
 	var pe *fs.PathError
 	var le *os.LinkError

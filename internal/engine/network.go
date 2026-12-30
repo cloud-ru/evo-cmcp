@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -12,12 +13,12 @@ import (
 	"strconv"
 	"strings"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // vmNetwork is where a new VM is plugged in. The compute create API 500s
@@ -31,6 +32,7 @@ type vmNetwork struct {
 	SecurityGroupID string
 	SecurityGroup   string
 	group           *provision.SecurityGroup
+	groupListReason sgrules.PortReason
 	gateway         string
 	check           NetworkCheck
 	listed          bool
@@ -102,6 +104,8 @@ func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (
 		}
 	} else {
 		if zoneRef == "" {
+			// No zone and no subnet of an unknown zone to take: the zone
+			// is the setting to fix, not a subnet of zone "" (G140-2).
 			return n, errNoZone()
 		}
 		return n, NoSubnetError(n.ZoneName, zoneID)
@@ -109,7 +113,12 @@ func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (
 
 	sgs, err := e.Cloud.ListSecurityGroups(ctx, projectID)
 	if err != nil {
-		return n, fmt.Errorf(i18n.T("list security groups: %w", "список групп безопасности: %w"), err)
+		// Share only the classification with the preview. A live deploy
+		// still stops here, without printing the adapter's response body.
+		n.groupListReason = portReadReason(err)
+		return n, clerrors.Wrap(clerrors.Reason(err),
+			i18n.T("Could not list security groups.", "Не удалось получить список групп безопасности."),
+			i18n.T("Check project access and retry.", "Проверьте доступ к проекту и повторите попытку."), err)
 	}
 	if want := e.Config.SecurityGroup; want != "" {
 		for _, g := range sgs {
@@ -153,11 +162,19 @@ func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (
 // FIP is billed, so deploy and the MCP provision refuse before creating
 // anything.
 func NoSubnetError(zoneName, zoneID string) error {
+	// Name what to pass first (subnet_id / region); the console only when
+	// the project has no subnet in any zone (G130-27). The tool answer that
+	// surfaces this error may add "missing": ["subnet_id"] so the CLI words
+	// the hint with --subnet-id.
 	return &noSubnetError{ce: clerrors.New(clerrors.CodeConfigInvalid,
 		i18n.Tf("no subnet for zone %s in the project", "в проекте нет подсети для зоны %s", zoneText(zoneName, zoneID)),
 		i18n.T("Pass subnet_id (list: list_subnets) or another zone (region); ", "Передайте subnet_id (список: list_subnets) или другую зону (region); ")+NoSubnetAnywhere())}
 }
 
+// NoSubnetAnywhere ends a hint for a zone without a subnet: what to do
+// when the project has a subnet in no zone. evo creates subnets itself
+// (subnet_create, 1.6), not only the console (F17, agent runs of Grok on
+// 1.6.0).
 func NoSubnetAnywhere() string {
 	return i18n.T("if the project has no subnet in any zone, create one (subnet_create).",
 		"если в проекте нет подсети ни в одной зоне — создайте её (subnet_create).")
@@ -176,6 +193,11 @@ func IsNoSubnet(err error) bool {
 	return stderrors.As(err, &e)
 }
 
+// SubnetNotInProjectError: subnet_id names a subnet the project's list does
+// not have. SubnetNotInZoneError: it names one of another zone, by its zone
+// id or by a zone name in its name (provision.SubnetNamesOtherZone). Either
+// keeps the VM from booting while it and its boot FIP are billed: provision
+// refuses before the question (G130-27, D39) and before creating anything.
 func SubnetNotInProjectError(subnetID string) error {
 	return clerrors.New(clerrors.CodeConfigInvalid,
 		i18n.Tf("subnet %s is not in the project", "подсети %s нет в проекте", subnetID),
@@ -284,6 +306,15 @@ type NetworkCheck struct {
 	NoSystemEgress bool   `json:"no_system_egress,omitempty"`
 }
 
+// checkNetwork resolves the subnet and the group as provision does (the
+// zone's main subnet or subnet_id; the zone's default group) and checks
+// them; nil when nothing is wrong or nothing could be read. The subnet
+// and the group are the ones provision takes, nil when they could not be
+// read: the preview names them before the question (axis 4; agent run of
+// 1.7.0, №8), the group also where the ports open (P5). A zone the
+// lists show without a subnet or a group is the error provision refuses
+// with (NoSubnetError, NoSecurityGroupError): the preview refuses it before
+// the question, as an image the project cannot use (D35, G13-3).
 func (e *Engine) checkNetwork(ctx context.Context, projectID, zoneID, zoneName, subnetID string) (*NetworkCheck, *provision.Subnet, *provision.SecurityGroup, error) {
 	if projectID == "" || zoneID == "" {
 		return nil, nil, nil, nil
@@ -394,6 +425,8 @@ func zoneText(name, id string) string {
 // anything is created. Failures are reported, not fatal: the VM exists and
 // the ports can be opened in the console.
 func (e *Engine) openPorts(ctx context.Context, projectID, sgID string, tcp, udp []int, cidr string, rec *state.DeploymentRecord) {
+	// The source the ports are opened from: the repeat of an unfinished
+	// deploy opens the missing ones from it, not wider (D82, R-36).
 	rec.Cidr = sgrules.Source(cidr)
 	res := sgrules.Open(ctx, e.Cloud, projectID, sgID, tcp, udp, cidr, rec.VMID, rec)
 	group := rec.SecurityGroupName
@@ -454,6 +487,10 @@ func quoted(names []string) string {
 	return strings.Join(q, ", ")
 }
 
+// alreadyOpenText is the deploy line about ports another rule opens.
+// The name of the group is the cloud's: quoted on one line, as quoted
+// names the groups beside it (a line of progress has no marker; A19-12,
+// #2432).
 func alreadyOpenText(labels []string, group string) string {
 	if len(labels) == 1 {
 		return i18n.Tf("port %s is already open in group %s — no rule created, destroy will not touch it",

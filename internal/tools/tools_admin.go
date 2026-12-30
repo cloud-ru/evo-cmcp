@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -13,12 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/auth"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 // adminGET performs an authenticated GET against an absolute Cloud.ru API URL
@@ -143,6 +144,11 @@ func (s *Registry) projectID(ctx context.Context) string {
 // one). This is where a k8s cluster_sa_id can be discovered.
 func (s *Registry) handleIamServiceAccounts(ctx context.Context, args map[string]any) (string, bool) {
 	pid := firstNonEmptyStr(stringArg(args, "project_id"), s.projectID(ctx))
+	// Every page (#98). The next page is asked for by pageToken, as
+	// iam-gw-public.yaml names it; the answer is read in both spellings
+	// (serviceAccounts/nextPageToken in the spec, service_accounts/
+	// next_page_token live, IAM-2). Only one spelling of the query is
+	// sent: a parameter the API does not know can fail the call (AUD-2).
 	out := make([]map[string]any, 0)
 	seen := make(map[string]bool)
 	err := pager.All("iam: service accounts", func(token string) (string, error) {
@@ -196,6 +202,15 @@ func (s *Registry) handleIamServiceAccounts(ctx context.Context, args map[string
 // for the tests of the CLI, whose 'evo project list' calls org_projects).
 var OrgProjectsURL = "https://organization.api.cloud.ru/v3/projects"
 
+// handleOrgProjects lists projects the caller can see. A key the
+// Organization API does not list projects for (a project-level service
+// account: 400 "user not found", 14.10.2026) is not a failure — the key
+// works in its project. As 'evo project list' does (QA r3 C3), the answer
+// is then projects: null, the active project and a note, not an error
+// (it was NOT_FOUND, exit 4, from "user not found" in the message). Only
+// 400/403/404 are that case: a 401, a 429 or a 5xx is a failure of the
+// call (orgHTTPError), not a property of the key. A project-bound registry
+// (SetProjectBound) lists accessible projects admitted by its policy.
 func (s *Registry) handleOrgProjects(ctx context.Context, args map[string]any) (string, bool) {
 	eng, active, err := s.diagnosticEngine(nil)
 	if err != nil {
@@ -212,6 +227,8 @@ func (s *Registry) handleOrgProjects(ctx context.Context, args map[string]any) (
 		hint := i18n.T("Not an error: the key works in the active project (whoami). Pass project_id where a tool takes one.",
 			"Это не ошибка: ключ работает в активном проекте (evo whoami). Передавайте project_id там, где инструмент его принимает.")
 		if active == "" {
+			// No active project: "the key works in the active project" was
+			// wrong exactly where it was shown (release audit, R-13).
 			hint = i18n.T(orgNoProjectHint,
 				"Проект не задан, а этот ключ не может получить список проектов (ключ сервисного аккаунта никогда не может). Возьмите UUID проекта из консоли Cloud.ru (того проекта, где у сервисного аккаунта есть роли) и задайте его: evo configure --project-id <uuid>, CLOUDRU_PROJECT_ID или project_id там, где инструмент его принимает.")
 		}
@@ -246,6 +263,10 @@ func (s *Registry) handleOrgProjects(ctx context.Context, args map[string]any) (
 	return toJSON(map[string]any{"projects": out, "active": active}), false
 }
 
+// orgProjectPages reads every page of the project list of the Organization
+// API with the token of tp (#98): api.op.v3.yaml answers next_page_token
+// and takes page_token. laterPage: err is the failure of a page after the
+// first.
 func orgProjectPages(ctx context.Context, tp auth.TokenProvider) (raw []map[string]any, laterPage bool, err error) {
 	// An empty page ends the list of the Organization API (IAM-10).
 	err = pager.AllUntilEmpty("organization: projects", pager.MaxPages, func(token string) (string, int, error) {
@@ -308,6 +329,9 @@ func quotaUsagesURL(projectID string) string {
 	return url
 }
 
+// QuotaProbe is engine.Engine.QuotaProbe: it reads the project's
+// quota usages as org_quotas does; a 403 is engine.ErrQuotasForbidden — a
+// key of a project reads none (P37, D60).
 func QuotaProbe(ctx context.Context, tp auth.TokenProvider, projectID string) error {
 	_, err := tokenGET(ctx, tp, quotaUsagesURL(projectID))
 	var he *adminHTTPError
@@ -320,7 +344,22 @@ func QuotaProbe(ctx context.Context, tp auth.TokenProvider, projectID string) er
 // handleOrgQuotas lists quota usages (limits vs usage) — useful for capacity
 // planning. Requires the caller to have customer/project quota permissions.
 func (s *Registry) handleOrgQuotas(ctx context.Context, args map[string]any) (string, bool) {
-	projectID := stringArg(args, "project_id")
+	rows, err := s.readOrgQuotas(ctx, stringArg(args, "project_id"))
+	if err != nil {
+		if errors.Is(err, engine.ErrQuotasForbidden) {
+			err = clierrors.Wrap(clierrors.CodeAPIError,
+				i18n.T("Access to organization quotas denied (HTTP 403).", "Доступ к квотам организации запрещён (HTTP 403)."),
+				i18n.T("This service account cannot read organization quotas. Check its roles at the organization level.",
+					"У сервисного аккаунта нет прав на чтение квот организации. Проверьте его роли на уровне организации."), err)
+		}
+		return errResult(err), true
+	}
+	return toJSON(map[string]any{"quota_usages": rows}), false
+}
+
+// readOrgQuotas returns complete, named usages for the direct read and the
+// PostgreSQL preview. Only a refusal of the first page identifies key scope.
+func (s *Registry) readOrgQuotas(ctx context.Context, projectID string) ([]map[string]any, error) {
 	url := quotaUsagesURL(projectID)
 	var raw []map[string]any
 	firstPage := true
@@ -370,22 +409,16 @@ func (s *Registry) handleOrgQuotas(ctx context.Context, args map[string]any) (st
 	})
 	if err != nil {
 		var he *adminHTTPError
-		if firstPage && errors.As(err, &he) && he.Status == http.StatusForbidden {
-			return toJSON(map[string]any{
-				"status":       "unavailable",
-				"quota_usages": []any{},
-				"reason":       clierrors.CodeAPIError,
-				"note": i18n.T("this service account lacks customer/organization quota scope; quota usages are not readable with the current credentials",
-					"у сервисного аккаунта нет прав на квоты организации: использование квот этим ключом не прочитать"),
-				"detail": err.Error(),
-			}), false
+		if errors.As(err, &he) {
+			if !firstPage {
+				return nil, orgHTTPError(he)
+			}
+			if he.Status == http.StatusForbidden {
+				// Keep both the preview reason and the HTTP status for errResult.
+				return nil, errors.Join(engine.ErrQuotasForbidden, he)
+			}
 		}
-		// Preserve the service refusal on the first request. A missing
-		// continuation was already classified as an incomplete list.
-		if !firstPage && errors.As(err, &he) {
-			err = orgHTTPError(he)
-		}
-		return errResult(err), true
+		return nil, err
 	}
 	types := s.quotaTypes(ctx)
 	out := make([]map[string]any, 0, len(raw))
@@ -399,9 +432,14 @@ func (s *Registry) handleOrgQuotas(ctx context.Context, args map[string]any) (st
 		}
 		out = append(out, row)
 	}
-	return toJSON(map[string]any{"quota_usages": out}), false
+	return out, nil
 }
 
+// quotaTypes are the name, the unit and the product of each quota type
+// by its code, from the catalogue of quota types (FB15-8); nil when it is
+// not read — the rows keep their codes. The catalogue is one answer, not
+// paged (organization api.op.v3.yaml, v3ListQuotaResourceTypesResponse:
+// resource_types of v3QuotaResourceType — code, name, product_name, unit).
 func (s *Registry) quotaTypes(ctx context.Context) map[string]map[string]any {
 	m, err := s.adminGET(ctx, "https://organization.api.cloud.ru/v3/quotas/resourceTypes")
 	if err != nil {
@@ -426,6 +464,12 @@ func (s *Registry) quotaTypes(ctx context.Context) map[string]map[string]any {
 	return out
 }
 
+// OrgClient is the HTTP client of the Organization API, for every reader of
+// it (the tools of org and evo configure): the Organization API answers 404
+// to a key that cannot list projects (handleOrgProjects), in a form not
+// probed, so a 404 stays a 404 (D63, Keep404) — one policy, not two
+// (FB160-3). It repeats a GET on a dropped connection or a 502/503/504, as
+// the service clients do.
 func OrgClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: &httpretry.Transport{Policy: httpretry.Policy{Keep404: true}}}
 }

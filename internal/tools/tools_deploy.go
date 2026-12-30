@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -19,20 +20,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/floatingip"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/state"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -110,15 +111,21 @@ func (s *Registry) savedPlan(ctx context.Context, dir, planID string) (*deploypl
 // from that plan's parameters and overlays only the provided fields (a patch),
 // so the user can tweak one value without restating everything.
 func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (string, bool) {
+	// The ports first, before the cloud: the rule of open_ports (QA-3).
 	ports, err := portsArg("ports", args["ports"])
 	if err != nil {
 		return errResult(err), true
 	}
+	// A negative disk_gb is the caller's, not the cloud's: USAGE before the
+	// token, not an IAM or network error first (release audit, REL-9).
 	if _, ok := args["disk_gb"]; ok {
 		if err := provision.CheckBootDiskGB(intArg(args, "disk_gb", 0)); err != nil {
 			return errResult(clierrors.Prefix("disk_gb: ", err)), true
 		}
 	}
+	// Resolve local engine first (0 HTTP): enforces D48 ProjectRequired before
+	// ssh_key validation and lets base_plan_id + ssh_key be checked locally
+	// before acquiring an IAM token (D134).
 	eng, err := s.localEngine(ctx, nil)
 	if err != nil {
 		return errResult(err), true
@@ -228,6 +235,8 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	if err != nil {
 		return errResult(err), true
 	}
+	// A name another VM has is refused now, not at deploy_apply: only the
+	// folder's own VM is planned again (D73).
 	if ans, refused := vmNameFree(ctx, eng, plan.VM.Name, ownIn(folderVMs(planDeploymentView(ctx, eng)))); refused {
 		return ans, true
 	}
@@ -241,6 +250,7 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		apply = i18n.T("On explicit approval, run evo deploy apply <plan_id>.",
 			"После явного согласия примените план: evo deploy apply <plan_id>.")
 		if plan.ComposeRequired {
+			// deploy_apply makes the VM and nothing on it (G13-7).
 			apply += i18n.T(" evo deploy apply creates the VM without the application: to deploy the compose project, run evo deploy instead.",
 				" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
 		}
@@ -248,6 +258,7 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		apply = i18n.T("On explicit approval, call deploy_apply with this plan_id.",
 			"После явного согласия вызовите deploy_apply с этим plan_id.")
 		if plan.ComposeRequired {
+			// deploy_apply makes the VM and nothing on it (G13-7).
 			apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
 				" deploy_apply создаёт ВМ без приложения: чтобы развернуть проект compose, вызовите deploy.")
 		}
@@ -304,6 +315,11 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	return toJSON(view), false
 }
 
+// planDefaults fills what the call left out from the configuration
+// (profile, .evo.yaml, CLOUDRU_*), as deploy does: the zone from region,
+// the flavor (unless the call sizes by cpu/ram), the image by image_id or
+// image. deploy_plan ignored them and planned ru.AZ-2 while 'evo deploy'
+// used the configured zone (release audit, A-002). Arguments of the call win.
 func planDefaults(ctx context.Context, eng *engine.Engine, p deployplan.Params) (deployplan.Params, error) {
 	cfg := eng.Config
 	if p.Zone == "" {
@@ -346,7 +362,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		fileID = accessID[0]
 	}
 	return state.Update(state.DefaultPath(stateDir), stateLockWait, func(sf *state.File) error {
-		now := time.Now()
+		now := clock.Now()
 		vmIP := res.PublicIP
 		expectedVMIP := ""
 		if !res.FIPConfirmed {
@@ -370,13 +386,15 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			Region:              plan.VM.Zone.ID,
 			SSHUser:             plan.SSH.Login,
 			Status:              status,
-			Source:              state.SourceDeployApply,
-			PlanID:              plan.PlanID,
-			SecurityGroupID:     res.Ports.SecurityGroupID,
-			SecurityGroupPorts:  res.Ports.SecurityGroupPorts,
-			OpenedRules:         res.Ports.OpenedRules,
-			CreatedAt:           now,
-			UpdatedAt:           now,
+			// Its way on, when unfinished, is deploy_apply with its plan
+			// (D82, R-35).
+			Source:             state.SourceDeployApply,
+			PlanID:             plan.PlanID,
+			SecurityGroupID:    res.Ports.SecurityGroupID,
+			SecurityGroupPorts: res.Ports.SecurityGroupPorts,
+			OpenedRules:        res.Ports.OpenedRules,
+			CreatedAt:          now,
+			UpdatedAt:          now,
 		}
 		if rec.VMIP != "" {
 			rec.PendingFloatingIPID = ""
@@ -385,6 +403,10 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		if rec.FloatingIPExternal {
 			rec.MarkFloatingIPNotOwned()
 		}
+		// The record is as old as the plan the VM was made by, not the end
+		// of the wait for it: a VM slow to SSH would be older than its own
+		// record, and D73 would refuse its destroy (FB170-1). The plan's
+		// time is the one ownVM took the VM as the plan's by.
 		if !plan.CreatedAt.IsZero() && plan.CreatedAt.Before(now) {
 			rec.CreatedAt = plan.CreatedAt
 		}
@@ -548,6 +570,9 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 		}
 	}
 
+	// Reject a saved plan carrying an explicit legacy DSA (ssh-dss) key or an
+	// invalid/non-canonical explicit public SSH key before selecting password
+	// access or asking for consent, uniformly across CLI, stdio MCP, and HTTP MCP (D134).
 	if err := validateSavedPlanKeys(eng, plan); err != nil {
 		return noPassword, filled, false, err
 	}
@@ -611,6 +636,13 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 // the same directory to release the state before recording a VM it created.
 const stateLockWait = 2 * time.Minute
 
+// planDeployApply plans the execution of a previously-resolved plan: the
+// plan from the local file only (no token, no request), the keys checked
+// against it, the preview the user approves — the VM, the project, the SSH
+// keys and the price deploy_plan quoted — not a pointer to an earlier
+// answer (break 1.2, B12-8). A plan_id that is malformed, unknown or
+// expired, and keys changed since the plan, are refused here, before the
+// question: there is nothing to approve (D35; audit Fable 1.8, FB180-7).
 func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*Plan, error) {
 	planID := stringArg(args, "plan_id")
 	if planID == "" {
@@ -630,6 +662,8 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 	cli := callerOf(ctx) != nil
 	plan, err := deployplan.Load(eng.StateDir, planID, cli)
 	if err != nil {
+		// Only a plan that is gone: one that is there and expired or
+		// corrupt keeps Load's own words («Риск», conclusion 131, К1).
 		if deployplan.Gone(eng.StateDir, planID) {
 			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng, cli); applied != nil {
 				return nil, applied
@@ -667,6 +701,7 @@ func checkDeployApplyState(stateDir string, projectBound bool) (*state.File, err
 }
 
 func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan) (*Plan, error) {
+	// A step that goes on with a VM that is gone makes no new one (D102).
 	argVM := stringArg(args, continuedVMArg)
 	cli := callerOf(ctx) != nil
 	if argVM != "" && !isUUID(argVM) {
@@ -720,6 +755,10 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		createdDesc = plan.Continuation.Description
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
+	// The keys deploy_apply appends are the ones the plan showed (R-68):
+	// a key added since gets no SSH login nobody saw — refused before
+	// anything is written, as deploy refuses a compose file changed since
+	// its consent.
 	if mode != VMAccessHTTP {
 		if err := eng.EnsureSSHKey(); err != nil {
 			return nil, err
@@ -734,6 +773,9 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			return nil, err
 		}
 	}
+	// The keys read here are the ones appended after the create: the file
+	// is not read again, so a key written while the VM is made gets no
+	// login either («Риск», conclusion 76).
 	var approvedKeys []string
 	approvedFile := ""
 	if !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey {
@@ -1054,6 +1096,8 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	if resumeVMID != "" {
 		answer["vm_id"] = resumeVMID
 	}
+	// The address an earlier apply asked for with no answer, not listed
+	// now: the question, with or without consent (D107).
 	if deployApplyAsk != nil {
 		if cli && continuedVMID == "" {
 			answer["message"] = i18n.Tf("evo deploy apply %s executes this plan: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost evo deploy plan quoted for it.",
@@ -1550,8 +1594,11 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 	show := &deployplan.Progress{OperatorSSH: s.projectBound && localKey, P: pp, Wait: eng.VMWaitLine(pp), Ports: func(r sgrules.OpenResult, rec *state.DeploymentRecord) {
 		engine.ShowOpenedPorts(pp, r, rec, cmp.Or(rec.SecurityGroupName, rec.SecurityGroupID))
 	}}
+	// The wait of an MCP call ends with its budget, of wait=false at once
+	// (D69); the CLI waits as before.
 	var until time.Time
 	if left, capped := s.waitLeft(ctx, args); capped {
+		// wall-clock: the end of the call's wait, D69.
 		until = time.Now().Add(left)
 	}
 	continuedID := stringArg(args, continuedVMArg)
@@ -2128,6 +2175,7 @@ func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip dep
 		applyExpected()
 		return
 	}
+	// Only the folder's own VM is adopted (D73).
 	plan.Owned = folderVMs(eng)
 	// After a person's yes the address of a lost create may still come:
 	// the new one bears another name.
@@ -2233,7 +2281,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	}()
 
 	onAccepted := func(vmID string) error {
-		recErr := recordAcceptedVM(ctx, vmID)
+		recErr := s.recordAcceptedVM(ctx, vmID)
 		stateErr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, &deployplan.ApplyResult{VMID: vmID, Status: "creating"}, "creating", access.fileID)
 		planErr := persistUnfinishedContinuation(vmID, "")
 		if stateErr == nil && recordedAttempt != "" {
@@ -2311,7 +2359,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					old.FloatingIPExternal = false
 					old.FloatingIPConflict = false
 					old.PendingFloatingIPID = ""
-					old.UpdatedAt = time.Now()
+					old.UpdatedAt = clock.Now()
 					updatedRec = true
 				}
 			}
@@ -2358,7 +2406,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 						old.MarkFloatingIPNotOwned()
 					}
 					old.FloatingIPConflict = true
-					old.UpdatedAt = time.Now()
+					old.UpdatedAt = clock.Now()
 					updated = true
 				}
 			}
@@ -2914,6 +2962,8 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			return errAnswer(s.planSaveError(planID, perr), fields), true
 		}
 		deployplan.ClearFIPPreview(eng.StateDir, planID)
+		// Cut by the call's budget or wait=false: not an error, the state
+		// so far and the plan to repeat, which finishes the VM (D69).
 		nextText := deployApplyCreatingNext(planID, res.VMID, cli)
 		if res.VMStatus == "running" && res.FIPNote != "" && isUUID(res.VMID) {
 			nextText = res.FIPNote
@@ -2927,6 +2977,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		if res.FloatingIPID != "" {
 			out["floating_ip_id"] = res.FloatingIPID
 		}
+		// The consent goes on for this VM and no other (continuedVM, D102).
 		if isUUID(res.VMID) {
 			nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})
 		}
@@ -3059,6 +3110,13 @@ func userKeyNames(keys []string) []any {
 	return out
 }
 
+// keyName is an authorized_keys entry in words: type, SHA256 fingerprint,
+// comment and options (command="…" runs instead of the login shell). The
+// comment and the options are text of .evo/user_authorized_keys, which may
+// have come with a repository someone else wrote: quoted as data, as text
+// from the cloud is (quoteCloud; «Риск», conclusion 92). An entry that does
+// not parse is never quoted raw, to avoid leaking unparsed key material or
+// comments.
 func keyName(entry string) string {
 	if images.ContainsUnsupportedDSAKey(entry, true) {
 		return i18n.T("unsupported ssh-dss (DSA) key", "неподдерживаемый ключ ssh-dss (DSA)")
@@ -3259,6 +3317,8 @@ func (s *Registry) handleListFlavors(ctx context.Context, args map[string]any) (
 		if f.Share != "" {
 			row["cpu_share"] = f.Share
 		}
+		// The card prices a vCPU at one rate: a share below a core is
+		// priced as a whole one (Ц-5, FB15-10).
 		if f.Share != "" && f.Share != "1:1" && est.Source == pricing.SourceVCPURAM {
 			row["est_note"] = "estimate without the vCPU share: the tariff prices a shared vCPU lower (tariff_url)"
 		}
@@ -3294,6 +3354,7 @@ func flavorMatches(f *provision.Flavor, args map[string]any) bool {
 	if s := stringArg(args, "share"); s != "" && f.Share != s {
 		return false
 	}
+	// The zone by its name in any case or its id, as D67 matches it.
 	if z := stringArg(args, "zone"); z != "" && !provision.AvailableIn(f, z, z) {
 		return false
 	}
@@ -3319,6 +3380,8 @@ func (s *Registry) handleListDiskTypes(ctx context.Context, args map[string]any)
 	out := make([]map[string]any, 0, len(dts))
 	for _, d := range dts {
 		row := map[string]any{"id": d.ID, "name": d.Name}
+		// Only what the catalogue sent (С5): no field, no key (D54,
+		// FB15-6: what a disk of the type may be, before it is asked for).
 		if d.MinSize != nil {
 			row["min_size_gb"] = *d.MinSize
 		}
@@ -3407,6 +3470,11 @@ func (s *Registry) handleListSecurityGroups(ctx context.Context, args map[string
 	return toJSON(map[string]any{"security_groups": out}), false
 }
 
+// handleOpenPorts adds ingress rules for the given ports to a security group.
+// planOpenPorts plans open_ports (gate.go): the group and its rules are read
+// before the question, a group that is not there is refused, and the
+// preview says the protocol and the source the rules open the ports to
+// (0.0.0.0/0 by default) and what is open already (G13-23, D35).
 func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Plan, error) {
 	sgRef := stringArg(args, "security_group")
 	ports, err := portsArg("ports", args["ports"])
@@ -3452,6 +3520,9 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 			alreadyOpen = append(alreadyOpen, strconv.Itoa(p))
 		}
 	}
+	// Who the rules act on, and the rule of D105: the whole internet on a
+	// shared group needs the person's word — refused before the question,
+	// with or without the consent. Only when a rule would be added.
 	use, err := sgGroupUse(ctx, eng, target)
 	if err != nil {
 		return nil, err
@@ -3479,6 +3550,9 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 			"В группе безопасности %q (%s из %s) уже открыты: %s. НЕ открыты, и open_ports правило для них не добавит: %s — правило пускает их только из другой группы безопасности (open_only_to_groups). Подтверждение ничего не изменит.",
 			target.Name, proto, cidr, open, strings.Join(only, ","))
 	} else if len(willOpen) == 0 {
+		// Nothing to open: the question stays until major (owner's decision
+		// 06.11, variant Г; a repeat without it is the class of D81), and
+		// the preview says the consent changes nothing.
 		message = i18n.Tf("Every port asked for is already open on security group %q (%s/%s from %s): the consent changes nothing, no rule is added.",
 			"Все запрошенные порты уже открыты в группе безопасности %q (%s/%s из %s): подтверждение ничего не изменит, правила не добавятся.",
 			target.Name, strings.Join(alreadyOpen, ","), proto, cidr)
@@ -3514,6 +3588,8 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 		var pending []portRuleChange
 		var missingID, unconfirmedState, idConflict bool
 		seenIDCount := map[string]int{}
+		// Why each port failed: the answer said status ok with failed ports and
+		// no reason, exit 0, when every rule was refused (QA 20.10, QA-3).
 		failures := map[string]string{}
 		var firstErr error
 		openedHere := map[int]bool{}
@@ -3721,6 +3797,8 @@ func securityGroupByRef(ctx context.Context, eng *engine.Engine, ref string) (*p
 		return named[0], nil
 	case 0:
 	default:
+		// The first the list gave was taken, and its rules were the ones
+		// changed (review of #315).
 		ids := make([]string, 0, len(named))
 		for _, g := range named {
 			ids = append(ids, g.ID)
@@ -3734,6 +3812,12 @@ func securityGroupByRef(ctx context.Context, eng *engine.Engine, ref string) (*p
 		i18n.T("list_security_groups lists the project's groups.", "Группы проекта — в выводе list_security_groups."))
 }
 
+// planClosePorts plans close_ports (gate.go), the delete of the ingress
+// rules open_ports adds — not its undo: a rule of the port that was there
+// before goes too (G13-9, D37; #1743): the ingress rules of exactly the ports, protocol and source
+// given, read before the question. A group that is not there is the call's
+// error; no rule to close is already deleted (D26), with no question. The
+// group is shared per zone: the preview says so, as open_ports' does.
 func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Plan, error) {
 	sgRef := stringArg(args, "security_group")
 	ports, err := portsArg("ports", args["ports"])
@@ -3829,6 +3913,7 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 				closed = append(closed, port)
 				continue
 			}
+			// A rule gone meanwhile is closed (D26).
 			if e := eng.Cloud.DeleteSecurityGroupRule(writeCtx, target.ID, c.ID); e == nil {
 				accepted = append(accepted, c.portRuleChange)
 			} else if !isGone(e) {
@@ -3879,6 +3964,10 @@ func fipRefNotBoth() error {
 
 // planReleaseFloatingIP plans the release of a floating IP (gate.go), refusing one in use.
 func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]any) (*Plan, error) {
+	// Both: the id was taken and the address dropped without a word —
+	// `evo vpc fip-release <id> --ip-address X` released the id's address
+	// (QA 20.10, QA-8). One of only spaces is USAGE too, as in vm_get
+	// (break r4, R4-11): id=" " alone went on to the lookup.
 	ref, key, err := oneOfArgs(args, fipRefNotBoth(), "id", "ip_address")
 	if err != nil {
 		return nil, err
@@ -3898,6 +3987,8 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	}
 	projectID := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"), eng.Config.ProjectID)
 
+	// Resolve to a concrete FIP (id, address, state), before the question:
+	// one that is not there is already released (D26).
 	var fipID, fipIP, state string
 	onNAT := false
 	if id != "" {
@@ -4005,6 +4096,12 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		return deleting, nil
 	}
 
+	// A SNAT gateway's address goes with the gateway: the API refuses to
+	// release it alone (422 floating_ip_address_is_used_by_nat_gateway).
+	// A refusal is local, nothing was released: USAGE (exit 1) with the
+	// reason; it had no reason and the CLI exited 5, API_ERROR (QA-6).
+	// Both refusals come before the consent: the call cannot go through
+	// whatever the person answers (A6, D31).
 	if onNAT {
 		msg := i18n.Tf("floating IP %s (%s) belongs to a SNAT gateway and is released with it (snat_delete) — whether to delete the gateway, ask the person; not released",
 			"плавающий IP %s (%s) принадлежит SNAT-шлюзу и освобождается вместе с ним (evo snat delete <id>) — удалять ли шлюз, спросите человека; адрес не освобождён", quoteCloud(fipIP), quoteCloud(fipID))
@@ -4074,6 +4171,8 @@ func (s *Registry) handleListFloatingIPs(ctx context.Context, args map[string]an
 			"available":   f.Available(),
 			"nat_gateway": f.OnNATGateway(),
 		}
+		// The zone only as the answer names it (D54, FB15-18): an address
+		// binds to a VM of its own zone.
 		if f.Zone != nil && f.Zone.Name != "" {
 			row["zone"] = f.Zone.Name
 		}
@@ -4095,6 +4194,18 @@ func planNetworkView(plan *deployplan.Plan) map[string]any {
 	return view
 }
 
+// appliedPlan is the refusal of a deploy_apply whose plan file is gone and
+// whose VM the folder's state records: the record of the deployment names
+// the plan that made it (D82). «Not found, it may have expired; run
+// deploy_plan again» named the state wrongly and led the agent to plan a
+// second VM (release plan 1.9, «Повтор у выпущенных инструментов», п. 3).
+// The words follow what the record says («Риск», conclusion 131, К2): the
+// plan was applied only when its VM came to run — the status the plan is
+// deleted on as done; a VM in error has its plan deleted too, and is not
+// «applied, nothing to apply» — it is a VM to decide about; any other
+// status is a VM that was not finished. The error is of the kind of a plan
+// that is not there — NOT_FOUND, the same exit code — with the words of
+// what happened. nil when no record of the folder names the plan.
 func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool, callerEng *engine.Engine, cliFlag ...bool) error {
 	cli := len(cliFlag) > 0 && cliFlag[0]
 	sf, err := state.Read(state.DefaultPath(stateDir))

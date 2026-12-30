@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -12,24 +13,35 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/compose"
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/floatingip"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/compose"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // errNoSize: the flavor is auto and the compose file cannot be read, so
 // there is nothing to size the VM by (deploy itself stops on the file).
 var errNoSize = i18n.Err("no compose file to size the VM by", "нет compose-файла для подбора размера ВМ")
 
+// DeployPreview is the preview of the MCP deploy (spec REQ-7, owner's
+// decision Q6): the VM deploy creates in a directory that has no deployment
+// yet, as Deploy would make it — its name, the project, the zone, the image,
+// the flavor given or sized for the compose file, the boot disk, the ports
+// of the compose file — completed and priced with reads only, as
+// CompletePreview does for provision (the network check aside: deploy
+// resolves its network on its own). nil when the directory already has a
+// deployment (or its state cannot be read): deploy then updates that VM and
+// creates no new one, so there is nothing to price. The error is a refusal
+// the reads found, an image the project cannot use, or a setting a new VM
+// needs and none gives (DeployInputError).
 func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview, error) {
 	return e.DeployPreviewWithCompose(ctx, cidr, nil)
 }
@@ -45,6 +57,12 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 	if sf.ActiveComposeDeployment() != nil {
 		return nil, nil
 	}
+	// What Deploy refuses before its question, the preview refuses in the
+	// same order (D48): the compose file, then, with the key at hand, the
+	// project and the image — a new VM without them fails whatever the
+	// answer — and the zone with the network (previewNetwork). Without the
+	// key the preview shows what is known and names what is missing (D31):
+	// the key is needed to create, not to look.
 	if project == nil {
 		project, err = e.parseCompose(e.Config.ComposeFile)
 		if err != nil {
@@ -244,7 +262,6 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 			return nil, err
 		}
 	}
-	p.PortRules = unavailablePortPreview(project, cidr)
 	if err := e.previewNetwork(ctx, p, sf, project, cidr); err != nil {
 		return nil, err
 	}
@@ -797,7 +814,12 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	if p.VM == nil || p.ProjectID == "" || e.Auth == nil || e.Cloud == nil {
+	if p.VM == nil || p.ProjectID == "" || e.Cloud == nil {
+		p.PortRules = unavailablePortPreview(project, cidr, sgrules.PortMissingParameters)
+		return nil
+	}
+	if e.Auth == nil {
+		p.PortRules = unavailablePortPreview(project, cidr, sgrules.PortAuthOrPermission)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, networkCheckTimeout)
@@ -806,10 +828,10 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	if err == nil {
 		e.Cloud.SetToken(tok.Value)
 	}
-	// The live deploy has already authenticated and selected the VM's
-	// group. Its SSH warning still applies if the token refresh fails.
-	n, selected := ctx.Value(deployNetworkKey{}).(*vmNetwork)
-	if selected {
+	// The CLI can also pass a failed group lookup on a dry run. Only
+	// a selected group can produce SSH warnings, even after a failed refresh.
+	n, fromGate := ctx.Value(deployNetworkKey{}).(*vmNetwork)
+	if fromGate && n.groupListReason == "" {
 		n.warnGroupRules(ctx, e)
 		// In the live human CLI the printer already gave these warnings.
 		if e.Printer.IsJSON() {
@@ -817,11 +839,12 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 		}
 	}
 	if err != nil {
+		p.PortRules = unavailablePortPreview(project, cidr, portReadReason(err))
 		return parent.Err()
 	}
 	quiet := *e
 	quiet.Printer = output.NewWithWriter(io.Discard, output.ModeJSON, false)
-	if !selected {
+	if !fromGate {
 		var picked vmNetwork
 		picked, err = quiet.selectNetwork(ctx, p.ProjectID, p.VM.Zone.ID)
 		n = &picked
@@ -831,11 +854,13 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	}
 	var ce *clerrors.CLIError
 	switch {
+	case n.groupListReason != "":
+		p.PortRules = unavailablePortPreview(project, cidr, n.groupListReason)
 	case err == nil:
 		p.SubnetID, p.SubnetName = n.SubnetID, n.SubnetName
 		p.SecurityGroup = &NetworkRef{ID: n.SecurityGroupID, Name: n.SecurityGroup}
 		p.PortRules = n.portPreview(ctx, e.Cloud, sf, nil, project, cidr)
-		if !selected {
+		if !fromGate {
 			// A standalone preview only uses embedded rules or the list
 			// already read for published ports. DNS is independent of both.
 			if len(n.group.Rules) > 0 || n.listed {
@@ -847,7 +872,12 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 			return err
 		}
 	case errors.As(err, &ce) && ce.Code == clerrors.CodeConfigInvalid:
+		// A zone without a subnet or a group: deploy refuses it, so the
+		// preview does, before the question (D35, G13-3). A list that
+		// could not be read stays the call's to meet.
 		return err
+	default:
+		p.PortRules = unavailablePortPreview(project, cidr, portReadReason(err))
 	}
 	if dt, err := quiet.resolveDiskType(ctx, p.ProjectID, defaultDiskTypeName); err == nil {
 		p.VM.Disk.TypeID = dt.ID
@@ -855,50 +885,67 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	return parent.Err()
 }
 
-func unavailablePortPreview(project *compose.Project, cidr string) *sgrules.PortPreview {
-	if project != nil && len(project.Ports)+len(project.UDPPorts) == 0 {
+// Use only typed errors (including wrapped IAM and 401/403 refusals).
+// Untrusted API messages cannot select a reason or reach preview text.
+func portReadReason(err error) sgrules.PortReason {
+	if isAuthLookupErr(err) {
+		return sgrules.PortAuthOrPermission
+	}
+	return sgrules.PortCloudReadFailed
+}
+
+// A readable Compose snapshot with no published ports needs no rule check,
+// even if an independent network lookup for the new VM failed.
+func unavailablePortPreview(project *compose.Project, cidr string, reason sgrules.PortReason) *sgrules.PortPreview {
+	if project == nil {
+		return sgrules.UncheckedPorts(cidr, sgrules.PortComposeUnreadable)
+	}
+	if len(project.Ports)+len(project.UDPPorts) == 0 {
 		return sgrules.NoPortChanges(cidr)
 	}
-	return sgrules.UncheckedPorts(cidr)
+	return sgrules.UncheckedPorts(cidr, reason)
 }
 
 func (n *vmNetwork) portPreview(ctx context.Context, cloud provision.CloudAPI, sf *state.File, rec *state.DeploymentRecord, project *compose.Project, cidr string) *sgrules.PortPreview {
 	if project == nil || len(project.Ports)+len(project.UDPPorts) == 0 || n.SecurityGroupID == "" {
-		return unavailablePortPreview(project, cidr)
+		return unavailablePortPreview(project, cidr, sgrules.PortMissingParameters)
 	}
 	rules, err := n.fullRules(ctx, cloud)
 	if err != nil {
-		return sgrules.UncheckedPorts(cidr)
+		return sgrules.UncheckedPorts(cidr, portReadReason(err))
 	}
 	return sgrules.PreviewPorts(sf, rec, n.SecurityGroupID, rules, project.Ports, project.UDPPorts, cidr)
 }
 
-// UpdatePortPreview reads the recorded group only for a deployment this call
-// may inspect. An unreadable compose file leaves the port step unknown.
+// UpdatePortPreview checks scope before revealing state, then state before
+// Compose, then applicability before prerequisites and cloud reads. The first
+// match wins. In particular a missing group on an accessible update is normal.
 func (e *Engine) UpdatePortPreview(parent context.Context, u *DeployUpdate, cidr string, projectBound bool) (*sgrules.PortPreview, error) {
 	rec := &u.Deployment
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
-	if u.compose == nil || rec.Status == "destroying" || rec.Status == "error" ||
-		(rec.ProjectID != "" && e.Config.ProjectID != "" && rec.ProjectID != e.Config.ProjectID) ||
-		(projectBound && (rec.ProjectID == "" || rec.ProjectID != e.Config.ProjectID)) {
-		return sgrules.UncheckedPorts(cidr), nil
-	}
-	if len(u.compose.Ports)+len(u.compose.UDPPorts) == 0 {
+	switch {
+	case e.OutsideDeployProject(rec) || projectBound && (rec.ProjectID == "" || rec.ProjectID != e.Config.ProjectID):
+		return sgrules.UncheckedPorts(cidr, sgrules.PortProjectBoundary), nil
+	case rec.Status == "destroying" || rec.Status == "error":
+		return sgrules.UncheckedPorts(cidr, sgrules.PortInvalidVMState), nil
+	case u.compose == nil:
+		return sgrules.UncheckedPorts(cidr, sgrules.PortComposeUnreadable), nil
+	case len(u.compose.Ports)+len(u.compose.UDPPorts) == 0:
 		return sgrules.NoPortChanges(cidr), nil
-	}
-	if rec.SecurityGroupID == "" {
+	case rec.SecurityGroupID == "":
 		return sgrules.NoRecordedGroup(cidr), nil
-	}
-	if e.Auth == nil || e.Cloud == nil {
-		return sgrules.UncheckedPorts(cidr), nil
+	case e.Cloud == nil:
+		return sgrules.UncheckedPorts(cidr, sgrules.PortMissingParameters), nil
+	case e.Auth == nil:
+		return sgrules.UncheckedPorts(cidr, sgrules.PortAuthOrPermission), nil
 	}
 	ctx, cancel := context.WithTimeout(parent, networkCheckTimeout)
 	defer cancel()
 	tok, err := e.Auth.Token(ctx)
 	if err != nil {
-		return sgrules.UncheckedPorts(cidr), parent.Err()
+		return sgrules.UncheckedPorts(cidr, portReadReason(err)), parent.Err()
 	}
 	e.Cloud.SetToken(tok.Value)
 	n := vmNetwork{SecurityGroupID: rec.SecurityGroupID}

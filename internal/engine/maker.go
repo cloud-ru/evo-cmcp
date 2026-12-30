@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -7,9 +8,9 @@ import (
 	"context"
 	"strconv"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // Maker is the key evo now runs with, as a deployment record keeps it;
@@ -18,6 +19,12 @@ func (e *Engine) Maker() *state.Maker {
 	return state.NewMaker(e.Config.ServiceAccountID, e.Config.KeyID)
 }
 
+// NotVisibleToThisKey is the refusal for a 404 on a record another key
+// made: Cloud.ru answers 404 for a VM this key does not see as for one
+// that is gone, so nothing is deleted and the record and its floating IP
+// are kept (release plan 1.8, L3; «Риск», conclusion 43). Nil when the
+// record is this key's or either key is unknown: then the 404 means gone,
+// as before.
 func (e *Engine) NotVisibleToThisKey(rec state.DeploymentRecord) error {
 	if !rec.CreatedBy.Other(e.Maker()) {
 		return nil

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package config resolves the configuration of evo from, highest
@@ -15,9 +16,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // Config holds all configuration values for evo.
@@ -36,8 +37,13 @@ type Config struct {
 	// KeyOrigin is where the key came from: OriginProfile, OriginEnv with
 	// KeyEnv in parentheses when it is set, OriginDefault without a key
 	// (whoami and doctor name it).
-	KeyOrigin        string `yaml:"-" json:"-"`
-	KeyExpiresAt     string `yaml:"-" json:"-"`
+	KeyOrigin string `yaml:"-" json:"-"`
+	// KeyExpiresAt is the term (RFC 3339) of a key evo login made, from the
+	// profile; "" for any other key (R-26).
+	KeyExpiresAt string `yaml:"-" json:"-"`
+	// ServiceAccountID is the account of a key evo login made, from the
+	// profile; "" for any other key. A deployment record keeps it: a key
+	// of the same account sees what the record names (L3, «Риск» 43).
 	ServiceAccountID string `yaml:"-" json:"-"`
 	// ServiceAccountName is the service account name recorded for a key
 	// evo login made, loaded atomically with KeyID and ServiceAccountID
@@ -86,7 +92,8 @@ type Config struct {
 	// The caller prints them to stderr.
 	Warnings []string `yaml:"-" json:"-"`
 
-	personalLogin string
+	personalLogin  string
+	composeFileSet bool // an explicit path, even if it equals the default
 }
 
 // PersonalLoginBinding identifies the profile and credential pair of a personal
@@ -131,6 +138,9 @@ type Options struct {
 	ProjectFile string
 	// Flags maps Config field names to values set via CLI flags.
 	Flags map[string]any
+	// SkipCredentials resolves local module targets without opening
+	// credentials.yaml or reading access keys from the environment.
+	SkipCredentials bool
 }
 
 // DefaultTimeout is how many seconds deploy, evo vm create and MCP
@@ -140,13 +150,42 @@ type Options struct {
 // long one does not look like a hang.
 const DefaultTimeout = 25 * 60
 
+const defaultComposeFile = "docker-compose.yml"
+
 // Defaults returns a Config with sensible default values.
 func Defaults() Config {
 	return Config{
 		Flavor:      "auto",
 		DiskSize:    10,
 		Timeout:     DefaultTimeout,
-		ComposeFile: "docker-compose.yml",
+		ComposeFile: defaultComposeFile,
+	}
+}
+
+// ResolveComposeFile is called only by deploy and init. Other commands can
+// load the same settings even in a directory with several Compose projects.
+func (c Config) ResolveComposeFile() (string, error) {
+	if c.composeFileSet || (c.ComposeFile != "" && c.ComposeFile != defaultComposeFile) {
+		return c.ComposeFile, nil
+	}
+	var found []string
+	for _, path := range []string{defaultComposeFile, "docker-compose.yaml", "compose.yml", "compose.yaml"} {
+		// Only absence rules out a candidate. Never silently deploy another
+		// file in place of a dangling link or an inaccessible path.
+		if _, err := os.Lstat(path); !stderrors.Is(err, os.ErrNotExist) {
+			found = append(found, path)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return defaultComposeFile, nil
+	case 1:
+		return found[0], nil
+	default:
+		return "", clerrors.New(clerrors.CodeUsage,
+			i18n.Tf("multiple Compose files found: %s", "найдено несколько Compose-файлов: %s", strings.Join(found, ", ")),
+			i18n.T("Choose one with 'evo deploy -f', compose_file or CLOUDRU_COMPOSE_FILE.",
+				"Укажите файл явно через 'evo deploy -f', compose_file или CLOUDRU_COMPOSE_FILE."))
 	}
 }
 
@@ -156,6 +195,11 @@ func ResolveWithSources(opts Options) (Config, []Source, error) {
 	if err != nil {
 		return Config{}, nil, err
 	}
+	// Set empty, the variable reads as unset: the default directory, with
+	// the person's profiles, is used — said, with its path (findings
+	// ledger 1.8, № 44). A refusal is 1.9, with a decision.
+	// With no default directory either (no HOME) there is no path to name:
+	// what needs one refuses with NoConfigDir.
 	if d, set := os.LookupEnv(EnvConfigDir); set && d == "" && Dir() != "" {
 		cfg.Warnings = append(cfg.Warnings, i18n.Tf("%s is set empty: the default configuration directory %s is used",
 			"%s задан пустым: используется каталог настроек по умолчанию %s", EnvConfigDir, Dir()))
@@ -208,7 +252,7 @@ func resolve(opts Options) (Config, map[string]string, error) {
 	cfg.Profile = name
 
 	// Layer 1: profile from $CONFIG/evo.
-	if err := applyProfile(&cfg, name, explicit, origins); err != nil {
+	if err := applyProfile(&cfg, name, explicit, opts.SkipCredentials, origins); err != nil {
 		return Config{}, nil, err
 	}
 
@@ -226,6 +270,9 @@ func resolve(opts Options) (Config, map[string]string, error) {
 
 	// Layer 3: env vars. An empty variable counts as unset.
 	for _, m := range envMapping {
+		if opts.SkipCredentials && (m.field == "S3AccessKey" || m.field == "S3SecretKey") {
+			continue
+		}
 		val := os.Getenv(m.envVar)
 		if val == "" {
 			continue
@@ -237,8 +284,10 @@ func resolve(opts Options) (Config, map[string]string, error) {
 		}
 		origins[m.field] = OriginEnv
 	}
-	if err := applyEnvCredentials(&cfg, origins); err != nil {
-		return Config{}, nil, err
+	if !opts.SkipCredentials {
+		if err := applyEnvCredentials(&cfg, origins); err != nil {
+			return Config{}, nil, err
+		}
 	}
 
 	// .evo.yaml or CLOUDRU_PROJECT_ID silently taking over the profile's
@@ -274,6 +323,7 @@ func resolve(opts Options) (Config, map[string]string, error) {
 		origins[key] = OriginFlag
 	}
 	cfg.ProjectOrigin = origins["ProjectID"]
+	cfg.composeFileSet = origins["ComposeFile"] != ""
 	cfg.KeyOrigin = keyOrigin(origins["KeyID"], cfg.KeyEnv)
 	warnAgentProject(&cfg, origins)
 	if err := pickImage(&cfg, origins); err != nil {
@@ -313,6 +363,9 @@ func pickImage(cfg *Config, origins map[string]string) error {
 	return nil
 }
 
+// envKey is the key pair the environment gives, with the names of its two
+// variables: one point that reads them, for the configuration and for the
+// error that names a half of the pair (findings ledger 1.8, № 130).
 type envKey struct{ keyID, secret, idVar, secretVar string }
 
 func envPair() envKey {
@@ -417,17 +470,27 @@ func splitLegacyKey(v string) (keyID, secret string, ok bool) {
 	return keyID, secret, found && keyID != "" && secret != ""
 }
 
+// ErrProfileSettings is safe to show even when local configuration paths
+// and profile names must remain private.
+var ErrProfileSettings = i18n.Err(
+	"The selected profile needs a section in config.yaml. Create it with evo configure or evo login.",
+	"Для выбранного профиля нужен раздел в config.yaml. Создайте его через evo configure или evo login.")
+
 // applyProfile merges config.yaml and credentials.yaml entries of profile.
-func applyProfile(cfg *Config, name string, explicit bool, origins map[string]string) error {
+func applyProfile(cfg *Config, name string, explicit, skipCredentials bool, origins map[string]string) error {
 	settings, err := readSettingsFile()
 	if err != nil {
 		return err
 	}
-	creds, credWarn, err := readCredentialsFile()
-	if err != nil {
-		return err
+	var creds credentialsFile
+	if !skipCredentials {
+		var credWarn []string
+		creds, credWarn, err = readCredentialsFile()
+		if err != nil {
+			return err
+		}
+		cfg.Warnings = append(cfg.Warnings, credWarn...)
 	}
-	cfg.Warnings = append(cfg.Warnings, credWarn...)
 
 	p, hasSettings := settings.Profiles[name]
 	c, hasCreds := creds.Profiles[name]
@@ -435,6 +498,9 @@ func applyProfile(cfg *Config, name string, explicit bool, origins map[string]st
 		if explicit {
 			if Dir() == "" {
 				return NoConfigDir()
+			}
+			if skipCredentials {
+				return clerrors.Wrap(clerrors.CodeConfigInvalid, ErrProfileSettings.Error(), "", ErrProfileSettings)
 			}
 			return clerrors.New(clerrors.CodeConfigInvalid,
 				i18n.Tf("profile %q not found in %s", "профиль %q не найден в %s", name, Dir()),
@@ -561,6 +627,8 @@ func applyProjectFile(cfg *Config, path string, origins map[string]string) error
 	}
 	mergeString(&cfg.ComposeFile, fileCfg.ComposeFile, "ComposeFile")
 	mergeString(&cfg.ProjectName, fileCfg.ProjectName, "ProjectName")
+	// security_group: was parsed and never merged: deploy opened the
+	// compose ports in the zone's default group (release audit, A-001).
 	mergeString(&cfg.SecurityGroup, strings.TrimSpace(fileCfg.SecurityGroup), "SecurityGroup")
 	if err := provision.CheckBootDiskGB(fileCfg.DiskSize); err != nil {
 		return clerrors.Wrap(clerrors.CodeConfigInvalid,

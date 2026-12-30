@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,9 +11,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/certmanager"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/certmanager"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // certClient builds an authenticated Certificate Manager client.
@@ -144,6 +146,8 @@ func (s *Registry) planCertImport(ctx context.Context, args map[string]any) (*Pl
 	if name == "" || server == "" || key == "" {
 		return answered(usageT("'name', 'server_certificate' and 'private_key' (PEM, or Base64 of it) are required", "нужны 'name', 'server_certificate' и 'private_key' (PEM или он же в Base64)"), true), nil
 	}
+	// The name is a field of its own, as in every create's preview: the
+	// question after a cut call names the certificate by it (D107).
 	preview := map[string]any{
 		"name": name,
 		"message": i18n.Tf("cert_import will upload certificate %q and its private key to Certificate Manager.",
@@ -176,6 +180,9 @@ func (s *Registry) planCertImport(ctx context.Context, args map[string]any) (*Pl
 	}}, nil
 }
 
+// pemArg is a PEM argument of cert_import as Certificate Manager takes it,
+// Base64: a PEM given as it is ("-----BEGIN …") is encoded, Base64 goes as
+// given (Q17, decision 21.10).
 func pemArg(args map[string]any, key string) string {
 	v := stringArg(args, key)
 	// The blank space before a pasted PEM goes; the PEM itself, its last
@@ -303,20 +310,29 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
+	// A certificate that is not there is already deleted (D26).
 	cert, err := cli.Get(ctx, id)
 	if err != nil {
 		return answered(s.deleteFailed("cert_delete", id, err)), nil
 	}
+	if s.projectBound && (!projectscope.SameExactID(stringArg(cert, "id"), id) || !deleteProjectMatches(ctx, cert, cli.ProjectID())) {
+		return nil, notInProject(kindCert, id)
+	}
+	// One value of force for the preview and the DELETE (Астра, full audit
+	// 14.11, finding 04): the argument, false by default. What force means
+	// is the specification's (Certificate Manager, DELETE
+	// /v1/certificate/{id}, parameter force: to delete a certificate even
+	// if other services use it).
 	force, _ := args["force"].(bool)
 	preview := map[string]any{"force": force, "message": i18n.Tf("cert_delete permanently deletes certificate %q if no service uses it (force=false: if one does, the service refuses the delete, by its specification).",
 		"cert_delete безвозвратно удаляет сертификат %q, если его не использует ни один сервис (force=false: если использует, сервис откажет в удалении — по его спецификации).", id),
 	}
 	if force {
-		preview["message"] = i18n.Tf("cert_delete permanently deletes certificate %q even if a service uses it (force=true): a load balancer or listener bound to it loses HTTPS.",
-			"cert_delete безвозвратно удаляет сертификат %q, даже если его использует сервис (force=true): привязанный балансировщик или обработчик теряет HTTPS.", id)
+		preview["message"] = i18n.Tf("cert_delete permanently deletes certificate %q even if a service uses it (force=true): the service may lose HTTPS.",
+			"cert_delete безвозвратно удаляет сертификат %q, даже если его использует сервис (force=true): у привязанного сервиса может перестать работать HTTPS.", id)
 	}
-	return &Plan{
-		provenProject: firstNonEmptyStr(stringArg(cert, "projectId"), stringArg(cert, "project_id")),
+	p := &Plan{
+		provenProject: projectField(cert),
 		provenNames:   nonEmptyStrings(stringArg(cert, "name")),
 		Preview:       preview,
 		Execute: func(ctx context.Context) (string, bool) {
@@ -326,7 +342,8 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 			out := map[string]any{"status": "deleted", "id": id, "force": force}
 			cloudText(out, "id")
 			return toJSON(out), false
-		}}, nil
+		}}
+	return s.deleteWithState("cert_delete", id, p, stringArg(cert, "state"), stringArg(cert, "status")), nil
 }
 
 func (s *Registry) handleCertUsage(ctx context.Context, args map[string]any) (string, bool) {
@@ -361,6 +378,9 @@ func (s *Registry) handleCertVersions(ctx context.Context, args map[string]any) 
 	return toJSON(v), false
 }
 
+// planCertPrivateKey plans cert_private_key (D35): the certificate is read
+// before the question — one that is not there is NOT_FOUND then, not after
+// consent (W6, G13-3).
 func (s *Registry) planCertPrivateKey(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "certificate_id")
 	if id == "" {
@@ -390,6 +410,15 @@ func (s *Registry) planCertPrivateKey(ctx context.Context, args map[string]any) 
 	}, nil
 }
 
+// pemKey turns the private key of a GetPrivateKey answer into PEM text, as
+// the description promises: the API sends the PEM Base64-encoded (swagger:
+// «Приватный ключ PEM в декодированном Base64»), and the tool passed that
+// on (release audit, L-19). The swagger names the field privateKey, the
+// live API sends private_key (live run 18.10: the key came out as Base64,
+// key_format missing); the field the API sent is decoded in place.
+// key_format says what it holds: "pem", or "base64" when the value does
+// not decode to a PEM block (passed on as the API sent it). Over HTTP the
+// redaction of both names still applies.
 func pemKey(pk map[string]any) {
 	field := "privateKey"
 	v, _ := pk[field].(string)

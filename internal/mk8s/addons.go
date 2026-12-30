@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package mk8s
@@ -13,9 +14,18 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
+
+// Addons (plugins) of Managed Kubernetes: the shared catalogue, the releases
+// of one addon, and installing a release into a cluster.
+//
+// The catalogue shapes (GET /v3/addons, GET /v3/addons/{name}) were read on
+// the live API (api-probe #5, 16.10.2026, docs/internal/standalone/BACKLOG.md
+// [k8s-addons]). The cluster side (POST and GET /v3/clusterAddons) comes from
+// the v3 spec only: the test project has no cluster, so it is not
+// live-verified yet.
 
 // addonPageSize is the page size of the catalogue calls; maxAddonPages stops
 // a server that keeps returning a next page token.
@@ -31,9 +41,12 @@ type Addon struct {
 	Description string `json:"description,omitempty"`
 	// Categories are Russian words of the console ("Сети", "Мониторинг").
 	Categories []string `json:"categories,omitempty"`
-	IsBillable *bool    `json:"isBillable,omitempty"`
-	CreatedAt  string   `json:"createdAt,omitempty"`
-	UpdatedAt  string   `json:"updatedAt,omitempty"`
+	// IsBillable is the catalogue's flag; the server-side filter on it does
+	// not match it (api-probe #5), so callers filter themselves. Nil when
+	// omitted by the API (optional in GET /v3/addons, no default).
+	IsBillable *bool  `json:"isBillable,omitempty"`
+	CreatedAt  string `json:"createdAt,omitempty"`
+	UpdatedAt  string `json:"updatedAt,omitempty"`
 }
 
 // AddonRelease is one installable release of an addon.

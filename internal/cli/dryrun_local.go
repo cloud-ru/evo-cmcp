@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -7,7 +8,7 @@ import (
 	"context"
 	"os"
 
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
 )
 
 // dryRunWrite is --dry-run of a local command that writes: the preview of

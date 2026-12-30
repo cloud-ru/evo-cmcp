@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -10,11 +11,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/containerapp"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/containerapp"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // caClient builds an authenticated Container Apps client.
@@ -85,6 +86,11 @@ var caNameRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 // lists the same without 9092, so 9092 is refused too).
 var caReservedPorts = []int{8008, 8012, 8013, 8022, 8112, 9090, 9091, 9092}
 
+// caDeployReq builds the create request of ca_deploy and checks what needs
+// no API, before the confirmation gate: an RFC 1123 name, a port the
+// platform does not reserve, 0 <= min_instances <= max_instances. The API
+// answered 400 «Invalid argument» without naming the field (release audit,
+// L-28).
 func caDeployReq(args map[string]any) (containerapp.CreateContainerReq, error) {
 	name := stringArg(args, "name")
 	image := stringArg(args, "image")
@@ -184,6 +190,8 @@ func caDeployPreview(req containerapp.CreateContainerReq) map[string]any {
 	return p
 }
 
+// planCaDeploy plans ca_deploy, which creates and runs a container app
+// (D35). Async.
 func (s *Registry) planCaDeploy(ctx context.Context, args map[string]any) (*Plan, error) {
 	req, err := caDeployReq(args)
 	if err != nil {
@@ -267,13 +275,18 @@ func (s *Registry) planCaDelete(ctx context.Context, args map[string]any) (*Plan
 	if err != nil {
 		return nil, err
 	}
-	if _, err := cli.Get(ctx, name); err != nil {
+	// An app that is not there is already deleted (D26), not a question.
+	app, err := cli.Get(ctx, name)
+	if err != nil {
 		return answered(s.deleteFailed("ca_delete", name, err)), nil
+	}
+	if s.projectBound && (!deleteProjectMatches(ctx, app, cli.ProjectID()) || app["name"] != nil && app["name"] != name) {
+		return nil, boundDeleteNotFound("ca_delete", name)
 	}
 	preview := map[string]any{"message": i18n.Tf("ca_delete permanently deletes container app %q.",
 		"ca_delete безвозвратно удаляет приложение %q.", name),
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	p := &Plan{provenProject: projectField(app), provenNames: nonEmptyStrings(stringArg(app, "name")), Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.Delete(ctx, name)
 		if err != nil {
 			return s.deleteFailed("ca_delete", name, err)
@@ -282,7 +295,9 @@ func (s *Registry) planCaDelete(ctx context.Context, args map[string]any) (*Plan
 		// is gone.
 		return deleteOutcome(ctx, args, goneWatch("ca_delete", name, map[string]any{"name": name}, op.ID, "ca_get",
 			func(ctx context.Context) (map[string]any, error) { return cli.Get(ctx, name) }))
-	}}, nil
+	}}
+	// CAP-4: a second DELETE starts another operation.
+	return s.deleteWithState("ca_delete", name, p, stringArg(app, "status"), stringArg(app, "state")), nil
 }
 
 func (s *Registry) handleCaLogs(ctx context.Context, args map[string]any) (string, bool) {
@@ -344,6 +359,12 @@ func (s *Registry) planCaStartStop(action string) Planner {
 			msg = i18n.Tf("ca_stop will stop container app %q (it stops serving requests).",
 				"ca_stop остановит приложение %q (оно перестанет обслуживать запросы).", name)
 		}
+		// The state of the app is read for the question only, and named
+		// in it: a repeat — a start of an app that runs — asks as before
+		// (its exit code does not change before the major) and shows what
+		// the app is now. A state that cannot be read is said, not
+		// refused: the call's own refusal is the platform's, as it was
+		// (release plan 1.9, «Повтор у выпущенных инструментов», п. 4).
 		preview := func(ctx context.Context) (map[string]any, error) {
 			out := map[string]any{"message": msg}
 			state, err := s.caState(ctx, name)
@@ -376,6 +397,13 @@ func (s *Registry) planCaStartStop(action string) Planner {
 	}
 }
 
+// caStartStopAnswer is the answer of ca_start or ca_stop to the platform's
+// operation: ok only when the operation is done (the answer as shipped);
+// one that ended with an error is the platform's refusal; one still going
+// on is starting or stopping, with the state of the app and its read as
+// the next step — Container Apps has no tool that reads an operation, and
+// the app is read until it runs or stops, as ca_delete reads it until it
+// is gone (CLAUDE.md §6, axis 2; Астра #1813).
 func caStartStopAnswer(ctx context.Context, cli *containerapp.Client, name, action string, op *containerapp.Operation) (string, bool) {
 	if msg, code, failed := opFailure(op.Error); failed {
 		opID := sanitizeOpID(ctx, op.ID)
@@ -408,6 +436,8 @@ func caStartStopAnswer(ctx context.Context, cli *containerapp.Client, name, acti
 		note = i18n.T("Cloud.ru took the command and has not finished it: the app stops now. ca_get shows its state.",
 			"Cloud.ru принял команду и ещё не выполнил её: приложение останавливается. Его состояние показывает ca_get.")
 	}
+	// An answer with no operation (no id, not done) says nothing of the
+	// command: the state of the app is not known («Риск», conclusion 227).
 	if _, ok := validCloudID(op.ID); !ok {
 		status = "waiting"
 		note = i18n.T("Cloud.ru answered no operation: whether the command is carried out is not known. ca_get shows the state of the app.",

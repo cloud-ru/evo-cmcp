@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -20,22 +21,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/bootstrap"
-	"github.com/cloud-ru/evo-cmcp/internal/clock"
-	"github.com/cloud-ru/evo-cmcp/internal/compose"
-	"github.com/cloud-ru/evo-cmcp/internal/confirm"
-	"github.com/cloud-ru/evo-cmcp/internal/deploy"
-	"github.com/cloud-ru/evo-cmcp/internal/deployplan"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/floatingip"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/images"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
-	"github.com/cloud-ru/evo-cmcp/internal/sgrules"
-	"github.com/cloud-ru/evo-cmcp/internal/sizer"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
-	"github.com/cloud-ru/evo-cmcp/internal/verify"
+	"github.com/shatim-ops/evo-cli/internal/bootstrap"
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/compose"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/deploy"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"github.com/shatim-ops/evo-cli/internal/sizer"
+	"github.com/shatim-ops/evo-cli/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/verify"
 )
 
 const (
@@ -78,6 +79,8 @@ func (composeHashMismatchErr) Error() string {
 	return i18n.T("compose hash mismatch", "хеш compose-файла не совпадает")
 }
 
+// ErrComposeHashMismatch reports that the single Compose snapshot parsed for
+// execution no longer matches DeployOptions.ExpectedComposeHash (R-38).
 var ErrComposeHashMismatch error = composeHashMismatchErr{}
 
 func composeChangedConsentError() error {
@@ -230,12 +233,25 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	}
 	*opts.Result = DeployResult{ComposeHash: project.Hash}
 	isNewDeploy := existing == nil
+	// Another project's compose file is never sent to this VM (D62).
 	w, err := e.composeCheckTarget(existing, opts.ComposeFile, reconciledMatch != nil)
 	if err != nil {
 		return err
 	}
 	if w != "" {
 		e.Printer.Warning(w)
+	}
+
+	// Preserve the original refusal code without disclosing a foreign
+	// deployment's identifiers in the CLI (including --dry-run).
+	if e.DeploymentView == nil && !isNewDeploy && e.OutsideDeployProject(existing) {
+		code := clerrors.CodeConfigInvalid
+		if existing.Status == "destroying" || existing.Status == "error" {
+			code = clerrors.CodeVMProvisionFailed
+		}
+		return clerrors.New(code,
+			i18n.T("The deployment is outside the selected project.", "Развёртывание за пределами выбранного проекта."),
+			i18n.T("Select the deployment's project with --project-id.", "Выберите проект развёртывания с помощью --project-id."))
 	}
 
 	// A destroy that stopped half-way (VM deleted, floating IP not yet
@@ -245,19 +261,16 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			i18n.Tf("deployment %s is being destroyed", "развёртывание %s в процессе удаления", existing.ID),
 			i18n.T("Ask the person whether to finish its delete ('evo destroy'), then deploy again.", "Спросите человека, завершить ли удаление ('evo destroy'), затем разверните заново."))
 	}
+	// A VM that went to error_creating is not reused: it never boots, and a
+	// re-run would give it a billed floating IP and retry SSH in a loop
+	// (release QA, B-lifecycle 4; register CMP-9: such a VM is deleted
+	// through the API).
 	if !isNewDeploy && existing.Status == "error" {
 		return DeployErrorStateError(existing, reconciledMatch != nil)
 	}
-	// One directory holds one deployment: never send this compose file to
-	// a VM of another project, nor open its ports there.
-	if e.DeploymentView == nil && !isNewDeploy && existing.ProjectID != "" && e.Config.ProjectID != "" && existing.ProjectID != e.Config.ProjectID {
-		return clerrors.New(clerrors.CodeConfigInvalid,
-			i18n.Tf("this directory already has deployment %s in project %s, not in %s",
-				"в этом каталоге уже есть развёртывание %s в проекте %s, а не в %s", existing.ID, existing.ProjectID, e.Config.ProjectID),
-			i18n.Tf("Update it with --project-id %s; to deploy to the new project instead, ask the person whether to delete it first ('evo destroy').",
-				"Обновите его с --project-id %s; чтобы развернуть в новом проекте, спросите человека, удалить ли его сначала ('evo destroy').", existing.ProjectID))
-	}
-
+	// A stopped VM takes no upload and runs nothing: refused with the cause
+	// before the question (axis 1), not asked and then timed out on SSH —
+	// and before «nothing to deploy», which would say the service runs.
 	if !isNewDeploy {
 		if err := e.DeployVMStopped(ctx, existing); err != nil {
 			return err
@@ -276,6 +289,12 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		e.Printer.Hint(i18n.T("Use --force to redeploy anyway.", "Развернуть заново всё равно: --force."))
 		return nil
 	}
+	// Updating the VM of an existing deployment needs consent as creating
+	// one does: it replaces what runs there, maybe in production, and the
+	// MCP deploy always asked for it (owner's decision Q1, spec REQ-12: one
+	// gate for both surfaces). Before v1.2 only a VM without a public IP
+	// was gated here, for the billed floating IP deploy makes for it
+	// (release QA, B-lifecycle 1); the preview still says so.
 	var approvedLostAsk string
 	var wantHeldSig string
 	var pendingReconcile *pendingDeployMatch
@@ -315,7 +334,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			if confirmedCall && reconciledMatch == nil && (existing.FloatingIPID != "" || existing.VMIP != "" || existing.ExpectedVMIP != "" || existing.FloatingIPUnconfirmed) {
 				rec := *existing
 				rec.FloatingIPUnconfirmed = true
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 				if ctx.Err() == nil && !stderrors.As(err, &going) {
 					if strings.TrimSpace(rec.ExpectedVMIP) == "" && strings.TrimSpace(rec.VMIP) != "" {
 						rec.ExpectedVMIP = strings.TrimSpace(rec.VMIP)
@@ -584,11 +603,21 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		}
 	}
 
+	// A dry run of a new VM without an access key shows the preview of what
+	// is known, the missing settings named in it, as the tool's own dry run
+	// does: the key is needed to create, not to look (D31, REL12-7; it was
+	// AUTH_REQUIRED).
 	if isNewDeploy && opts.DryRun && opts.Gate != nil && (e.Config.KeyID == "" || e.Config.Secret == "") {
 		_, err := opts.Gate(ctx, nil)
 		return err
 	}
 
+	// A new VM needs the project, and that is a setting to fix, not a cloud
+	// answer: refuse before the key is exchanged for a token, as every
+	// other project command does (tools engineFor) — behind a dead proxy
+	// the exchange gave API_UNREACHABLE (exit 1) instead (release audit,
+	// REL-8). With no key either, the key is named first (AUTH_REQUIRED):
+	// the provider refuses it with no request.
 	if isNewDeploy && e.Config.ProjectID == "" {
 		if (e.Config.KeyID == "" || e.Config.Secret == "") && e.Auth != nil {
 			if _, err := e.Auth.Token(ctx); err != nil {
@@ -597,6 +626,8 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		}
 		return clerrors.ProjectRequired()
 	}
+	// Nor without an image or a zone: settings too, refused before the
+	// token as the project is (D48).
 	if isNewDeploy {
 		if err := e.DeployInputError(); err != nil {
 			return err
@@ -650,6 +681,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			return err
 		}
 	}
+	// From here every step ends with the bound of the deploy (D69); the
+	// create of the VM above does not: a create cut midway is a VM
+	// without a record.
 	ctx, cancel := e.bounded(ctx)
 	defer cancel()
 	if !isNewDeploy {
@@ -671,7 +705,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		}
 		rec.ComposePath = composePath(opts.ComposeFile)
 		rec.ExposedPorts = project.Ports
-		rec.UpdatedAt = time.Now()
+		rec.UpdatedAt = clock.Now()
 		// A deploy whose bound came while the VM was created left it
 		// creating: wait for it before its floating IP and SSH.
 		if existing.Status == "creating" {
@@ -762,7 +796,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			} else if needStrictFIP || existing.Status == "creating" {
 				rec.FloatingIPUnconfirmed = true
 			}
-			rec.UpdatedAt = time.Now()
+			rec.UpdatedAt = clock.Now()
 			if !committed {
 				// A held address from a pending create stays resumable on
 				// verification failure unless consent pins the last snapshot.
@@ -803,7 +837,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				}
 				var going *InProgress
 				rec.FloatingIPUnconfirmed = true
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 				if ctx.Err() != nil || stderrors.As(ferr, &going) {
 					stateFile.UpsertDeployment(rec)
 					_ = state.Write(statePath, stateFile)
@@ -822,7 +856,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			rec.ExpectedVMIP = ""
 			if acceptedDown || needStrictFIP {
 				rec.FloatingIPUnconfirmed = !acceptedDown
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 			}
 			if pendingReconcile != nil {
 				if err := e.commitReconciledDeploy(stateFile, statePath, rec, pendingReconcile.attempt); err != nil {
@@ -861,6 +895,10 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	switch {
 	case isNewDeploy:
 	case rec.SSHHostKeyFingerprint == "" && unfinishedStatuses[existing.Status]:
+		// The VM this deploy created, which no run has reached over SSH
+		// yet: a bound of an MCP call ended the earlier run while it was
+		// created. It is a new VM, with the limit the CLI gives it in one
+		// call (FB171-1, D80).
 	case rec.SSHHostKeyFingerprint == "":
 		// Never reached over SSH (an earlier run timed out, or a VM made by
 		// vm create): it may be booting again after a reboot from the console.
@@ -874,6 +912,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		return err
 	}
 
+	// A wait for SSH a bound ended goes on (D80): its attempts and its
+	// start are the record's, not the call's, so the wait of deploy over
+	// MCP ends and says why as one call of the CLI does.
 	if rec.SSHWait == nil {
 		rec.SSHWait = &state.SSHWait{Since: clock.Now(), Limit: maxRetries}
 	}
@@ -884,13 +925,23 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		var going *InProgress
 		switch {
 		case stderrors.As(err, &going):
+			// Not a timeout: deploy goes on, and its record says so, as
+			// the answer does — logs and verify answer DEPLOY_IN_PROGRESS
+			// (D76). A running deployment stays running. Past the first
+			// minutes of the wait the answer says why SSH may never answer,
+			// as the CLI does (D80).
 			keepUnfinished(&rec)
 			if clock.Since(rec.SSHWait.Since) >= e.timings().SSHSlowNote {
 				going.Note = sshSlowText(rec.VMIP, rec.SSHWait.Limit)
 			}
 		case caller.Err() != nil:
+			// Cancelled (the MCP client, Ctrl-C): not the end of the wait
+			// either. The record stays unfinished with its wait, and the
+			// next deploy goes on counting (FB171-2).
 			keepUnfinished(&rec)
 		default:
+			// The status says which: a refused key or a changed host key
+			// is not a timeout, and a re-run will not fix it (QA r4 Q7).
 			rec.SSHWait = nil
 			rec.Status = "ssh_timeout"
 			switch clerrors.Reason(err) {
@@ -902,7 +953,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				rec.Status = "ssh_host_key_unsupported"
 			}
 		}
-		rec.UpdatedAt = time.Now()
+		rec.UpdatedAt = clock.Now()
 		stateFile.UpsertDeployment(rec)
 		return e.writeDecided(statePath, stateFile, err)
 	}
@@ -919,7 +970,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	rec.ComposeHash = project.Hash
 	rec.FloatingIPUnconfirmed = false
 	rec.Status = "deploying"
-	rec.UpdatedAt = time.Now()
+	rec.UpdatedAt = clock.Now()
 	stateFile.UpsertDeployment(rec)
 	if err := state.Write(statePath, stateFile); err != nil {
 		e.decided = true
@@ -928,11 +979,14 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 
 	// Install Docker if the image has none (Ubuntu/Debian chosen by init).
 	if err := e.prepareDocker(ctx, rec.VMIP, sshUserForConnect, rec.SSHHostKeyFingerprint); err != nil {
+		// One decision for the record and the answer, as for SSH: at the
+		// bound the record stays deploying (unfinished, D76) and the answer
+		// says so; a failure before it is docker_failed both ways (FB171-4).
 		err = e.atBound(caller, err)
 		var going *InProgress
 		if !stderrors.As(err, &going) && ctx.Err() == nil {
 			rec.Status = "docker_failed"
-			rec.UpdatedAt = time.Now()
+			rec.UpdatedAt = clock.Now()
 			stateFile.UpsertDeployment(rec)
 			return e.writeDecided(statePath, stateFile, err)
 		}
@@ -951,6 +1005,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	}
 	e.phase = "upload"
 	if err := e.Deployer.Upload(ctx, files); err != nil {
+		// One decision for the record and the answer, as for Docker: at the
+		// bound or cancelled the record stays deploying (D76); a failure
+		// before it is upload_failed both ways (D87, R-51).
 		err = e.atBound(caller, err)
 		var going *InProgress
 		if stderrors.As(err, &going) || ctx.Err() != nil {
@@ -958,7 +1015,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			return err
 		}
 		rec.Status = "upload_failed"
-		rec.UpdatedAt = time.Now()
+		rec.UpdatedAt = clock.Now()
 		stateFile.UpsertDeployment(rec)
 		return e.writeDecided(statePath, stateFile, clerrors.Wrap(clerrors.CodeUploadFailed,
 			i18n.T("uploading the compose file to the VM failed", "не удалось загрузить compose-файл на ВМ"),
@@ -966,6 +1023,14 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			err))
 	}
 
+	// Run docker compose up: a stage on the VM, apart from this session
+	// (vmstage, D69 variant C) — pulling images takes minutes, and the end
+	// of the session (the budget of an MCP call, a lost connection) does
+	// not cut it; the next deploy reads it. Its input is the compose file:
+	// a stage done for this one is not run again. The last lines go with a
+	// failure in every mode: with --json the output goes nowhere else
+	// (#558). They are the workload's words: the tool marks the field
+	// untrusted.
 	composeUp := fmt.Sprintf("cd %s && docker compose -f docker-compose.yml up -d", remoteComposeDir)
 	// --force (force) runs compose up again with the same compose file, as
 	// it did before the stage: the stage done for this input is not taken
@@ -977,12 +1042,17 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		err = fmt.Errorf(i18n.T("exit status %d", "код завершения %d"), st.Exit)
 	}
 	if err != nil {
+		// At the bound or cancelled the record stays deploying (D76), as
+		// for the upload and Docker: the next deploy takes the stage on.
 		err = e.atBound(caller, err)
 		var going *InProgress
 		if stderrors.As(err, &going) || ctx.Err() != nil {
 			e.decided = true
 			return err
 		}
+		// Over, not in progress: compose_failed with its own reason, one
+		// decision for the record and the answer (D87, R-51). logs reads
+		// the services then; a re-run runs compose up again.
 		ce := clerrors.Wrap(clerrors.CodeComposeFailed,
 			i18n.T("docker compose up failed", "docker compose up завершился ошибкой"),
 			i18n.T("Check your compose file; logs shows the services' logs (none if compose up started no container).",
@@ -993,7 +1063,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			ce.Hint += i18n.T(" The last lines of docker compose up are in output.", " Последние строки docker compose up — в output.")
 		}
 		rec.Status = "compose_failed"
-		rec.UpdatedAt = time.Now()
+		rec.UpdatedAt = clock.Now()
 		stateFile.UpsertDeployment(rec)
 		return e.writeDecided(statePath, stateFile, ce)
 	}
@@ -1001,7 +1071,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 
 	// Update state to running: compose up finished with this file.
 	rec.Status, rec.ComposeHash, rec.DeployedHash = "running", project.Hash, project.Hash
-	rec.UpdatedAt = time.Now()
+	rec.UpdatedAt = clock.Now()
 	stateFile.UpsertDeployment(rec)
 	if err := state.Write(statePath, stateFile); err != nil {
 		return e.deployStateError(err)
@@ -1029,6 +1099,8 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		e.Printer.StepDone(i18n.T("No exposed ports to verify", "Открытых портов нет, проверять нечего"))
 	}
 
+	// --json: the result on stdout, as destroy and status give it (QA r4
+	// Q1: "evo deploy --yes --json > deploy.json" in docs/exit-codes.md).
 	if e.Printer.IsJSON() {
 		out := map[string]any{
 			"status": "deployed", "vm_id": rec.VMID, "vm_ip": rec.VMIP,
@@ -1135,7 +1207,7 @@ func (e *Engine) deployUpdateFrom(sf *state.File, force bool, project *compose.P
 		u.ComposeChanged = &changed
 		// As Deploy skips it: a record of another project is refused
 		// before, so it is not "unchanged".
-		otherProject := existing.ProjectID != "" && e.Config.ProjectID != "" && existing.ProjectID != e.Config.ProjectID
+		otherProject := e.OutsideDeployProject(existing)
 		u.Unchanged = existing.UpToDate(project.Hash) && !force && !otherProject
 	}
 	return u
@@ -1276,7 +1348,7 @@ func (e *Engine) resolvePendingDeployAttempt(ctx context.Context, sf *state.File
 	for _, a := range pendingAttempts {
 		since := a.StartedAt
 		if since.IsZero() {
-			since = time.Now().Add(-24 * time.Hour)
+			since = clock.Now().Add(-24 * time.Hour)
 		}
 		found := provision.MatchCreatedVM(vms, projectID, vmName, since, a.Description)
 		if found != nil {
@@ -1317,7 +1389,7 @@ func (e *Engine) reconciledDeployRecord(match *pendingDeployMatch, project *comp
 		createdAt = vm.CreatedAt
 	}
 	if createdAt.IsZero() {
-		createdAt = time.Now()
+		createdAt = clock.Now()
 	}
 	creator := a.CreatedBy
 	if creator == nil {
@@ -1349,7 +1421,7 @@ func (e *Engine) reconciledDeployRecord(match *pendingDeployMatch, project *comp
 		ComposePath:           a.ComposePath,
 		ComposeHash:           a.ComposeHash,
 		CreatedAt:             createdAt,
-		UpdatedAt:             time.Now(),
+		UpdatedAt:             clock.Now(),
 	}
 	if project != nil {
 		rec.ExposedPorts = project.Ports
@@ -1461,9 +1533,16 @@ func (e *Engine) resolveFlavor(ctx context.Context, opts DeployOptions, project 
 	if err != nil {
 		return "", fmt.Errorf(i18n.T("list flavors: %w", "список flavor: %w"), err)
 	}
+	// The zone of the VM resolved as the create resolves it (ResolveZone:
+	// a UUID, or a name in any case), so the flavor is checked against the
+	// zone the VM goes to, as the preview checks it (D67; Fable, FB160-15,
+	// FB160-16): a flavor named or picked out of the zone stops here, before
+	// anything is created.
 	zone := e.deployZone(ctx, firstNonEmpty(opts.Region, e.Config.Region))
 
 	if flavor != "" && flavor != "auto" {
+		// A flavor the catalogue has not is refused first, as the preview
+		// refuses it (#470): before the image and the network are read.
 		for _, f := range flavors {
 			if f.ID == flavor || f.Name == flavor {
 				return flavor, FlavorOutOfZone(f, zone)
@@ -1523,6 +1602,10 @@ func (e *Engine) deployZone(ctx context.Context, region string) *deployplan.RefS
 	return &deployplan.RefSpec{ID: region, Name: region}
 }
 
+// zoneList is the project's zone list, read once per call: the flavor's
+// zone (deployZone) and the network's (resolveNetwork) resolve against
+// the same list (FB160-21). A list that could not be read is not kept: the
+// next reader asks again.
 func (e *Engine) zoneList(ctx context.Context) ([]*provision.AvailabilityZone, error) {
 	if e.zones != nil {
 		return e.zones, nil
@@ -1558,6 +1641,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	}
 
 	vmName := e.deployVMName()
+	// A VM of the project with this name, one this folder did not make, is
+	// refused here, before the question (FB170-2, D73): the create would
+	// get a 409 after the consent.
 	if err := e.deployNameFree(ctx, projectID, vmName, e.deployReadState(stateFile)); err != nil {
 		return state.DeploymentRecord{}, err
 	}
@@ -1619,6 +1705,15 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return state.DeploymentRecord{}, ctx.Err()
 	}
 	if err != nil {
+		// A failed group list leaves the preview incomplete. Reuse this
+		// read in the tool preview and stop even if the gate returns yes.
+		// A successful list with no matching group is still a refusal.
+		if opts.DryRun && opts.Gate != nil && network.groupListReason != "" {
+			if _, gateErr := opts.Gate(context.WithValue(ctx, deployNetworkKey{}, &network), nil); gateErr != nil {
+				return state.DeploymentRecord{}, gateErr
+			}
+			return state.DeploymentRecord{}, errDryRun
+		}
 		return state.DeploymentRecord{}, err
 	}
 	if want := opts.ExpectedTarget; want != nil && want.Action == "create" {
@@ -1779,7 +1874,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	}
 	req.Interfaces[0].AttachExternalIPID = BootFIPAttachID(bootFIP)
 
-	createStart := time.Now()
+	createStart := clock.Now()
 	vm, createErr := provision.CreateVMChecked(ctx, e.Cloud, req)
 	if createErr != nil && provision.CreateRejected(createErr) {
 		// The API refused the create: no VM came of it, and one found by
@@ -1874,8 +1969,8 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		// Saved now: a re-run after an interruption opens the ports here.
 		SecurityGroupID:   network.SecurityGroupID,
 		SecurityGroupName: network.SecurityGroup,
-		CreatedAt:         time.Now(),
-		UpdatedAt:         time.Now(),
+		CreatedAt:         clock.Now(),
+		UpdatedAt:         clock.Now(),
 	}
 	if vm.Name != "" {
 		rec.VMName = vm.Name
@@ -1950,6 +2045,10 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		wait.Done() // the question goes to the same terminal
 		deleted, err := e.handleInterrupt(sig, vm.ID, opts.NonInteractive)
 		if deleted {
+			// The VM goes asynchronously and its FIP stays attached until
+			// it is gone: wait, then release with retries, like destroy.
+			// Only then the record goes; if the FIP stays, the record keeps
+			// its floating_ip_id so 'evo destroy' finishes the job (QA H2).
 			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			gone, _, waitErr := e.waitVMGone(rctx, vm.ID)
@@ -1974,7 +2073,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			if ferr != nil {
 				e.Printer.Warning(ferr.Error())
 				rec.Status = "destroying"
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 				stateFile.UpsertDeployment(rec)
 				_ = state.Write(statePath, stateFile)
 				return rec, err
@@ -1989,6 +2088,8 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	}
 
 	var vmPollRefusals refusals
+	// The bound of the deploy (D69): the VM is in the state as creating;
+	// the next deploy takes it and goes on.
 	vmState := "creating"
 	for {
 		select {
@@ -2043,6 +2144,8 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			case "active", "running":
 				e.Printer.StepDone(i18n.Tf("VM %s active (%s)", "ВМ %s активна (%s)", vmText(&rec), ElapsedText(wait.Elapsed())))
 
+				// The floating (public) IP: attached at creation, or now —
+				// within the bound of the deploy (D69).
 				ctx, cancel := e.bounded(ctx)
 				defer cancel()
 				var publicIP, fipID string
@@ -2061,7 +2164,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				}
 				if _, changed := AsFIPChoiceChanged(err); changed {
 					rec.Status = "provisioned"
-					rec.UpdatedAt = time.Now()
+					rec.UpdatedAt = clock.Now()
 					stateFile.UpsertDeployment(rec)
 					_ = state.Write(statePath, stateFile)
 					return rec, err
@@ -2070,7 +2173,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 					// The VM is recorded with the mark of its address, and
 					// the call stops: no second address is reserved for it.
 					rec.Status = "provisioned"
-					rec.UpdatedAt = time.Now()
+					rec.UpdatedAt = clock.Now()
 					stateFile.UpsertDeployment(rec)
 					_ = state.Write(statePath, stateFile)
 					return rec, err
@@ -2083,7 +2186,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 						rec.FloatingIPExternal = false
 					}
 					rec.VMIP = publicIP
-					rec.UpdatedAt = time.Now()
+					rec.UpdatedAt = clock.Now()
 					stateFile.UpsertDeployment(rec)
 					_ = state.Write(statePath, stateFile)
 					return rec, err
@@ -2117,7 +2220,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 					}
 				}
 				rec.Status = "provisioned" // VM up; "running" once compose up succeeds
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 				stateFile.UpsertDeployment(rec)
 				if ctx.Err() != nil {
 					_ = state.Write(statePath, stateFile)
@@ -2135,9 +2238,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				return rec, nil
 			}
 			if provision.VMFailed(updated.Status) {
+				// The record says so too: status showed "creating" for a
+				// VM in error_creating (QA r4 Q6). destroy deletes it.
 				rec.Status = "error"
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 				stateFile.UpsertDeployment(rec)
+				// The record says the VM failed: so does the answer, whenever
+				// the bound comes (FB171-4).
 				return rec, e.writeDecided(statePath, stateFile, e.deployVMFailedError(vm.ID, updated.Status))
 			}
 		}
@@ -2172,6 +2279,17 @@ type AssignedFIP struct {
 	External bool
 }
 
+// AssignFloatingIP creates a floating IP and attaches it to the VM's primary interface.
+// It polls until the floating IP is in_use or times out. The FIP ID is set
+// as soon as the FIP exists, even with an error: the caller records it, so
+// destroy releases it (release audit, R-02). The waits are the engine's
+// Timings: a test world waits milliseconds, not the production 5 s polls.
+//
+// The marks of sf come first (floatingip.Settle): the address an earlier
+// call asked for with no answer is taken when the list shows it free or on
+// this VM; not shown, the call asks (an AskError) before it reserves
+// another. A create of this call with no answer leaves its mark in sf and
+// answers LostAddressError. sf is changed in memory; the caller writes it.
 func (e *Engine) AssignFloatingIP(ctx context.Context, vmID, vmName, projectID, azID string, sf *state.File) (ip, fipID string, err error) {
 	a, err := e.giveFloatingIP(ctx, nil, vmID, vmName, "", projectID, azID, sf, nil)
 	return a.IP, a.ID, err
@@ -2737,6 +2855,10 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		return att.IPAddress, "", nil
 	}
 
+	// Create floating IP with retry — only after a refusal, which made no
+	// address. A create with no answer is sent once: the address is looked
+	// for by its name, and one not found is a floatingip.LostError, not a
+	// second create (D107; «Риск», conclusion 180, У1).
 	report("%s", i18n.T("Creating floating IP...", "Создание floating IP..."))
 	var fip *provision.FloatingIP
 	for attempt := 0; attempt < 5; attempt++ {
@@ -2769,6 +2891,10 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		return "", "", fmt.Errorf(i18n.T("create floating IP: %w", "создание floating IP: %w"), err)
 	}
 
+	// Poll until floating IP is confirmed bound to this VM or its primary
+	// interface in an active/in_use state (or sustained confirmed "down" per D107).
+	// Unconfirmed binding stops before SSH while keeping fipID so destroy
+	// releases it and a retry does not reserve a second address.
 	fipID := fip.ID
 	knownIP := trustedFIPAddress(fip, fipID)
 	var downTracker downConfirmTracker
@@ -2901,6 +3027,18 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		"")
 }
 
+// createBootFIP makes a free floating IP to attach to the VM at creation.
+// When that fails the VM still gets an IP after boot (nil, nil) — except on
+// a quota rejection: the IP would fail after boot too, and the VM would be
+// billed with no way in, so that is an error before anything is created.
+//
+// The address of an earlier call whose create got no answer is looked for
+// first, by its exact name in sf (floatingip.Settle): found, it is taken;
+// not found, the call asks before it reserves another (an AskError). A
+// create of this call with no answer is not sent again: the call stops
+// before the VM, with the mark of the address in sf (a LostError the
+// caller writes), and no VM is billed beside an address nothing finds
+// (D107; «Риск», conclusion 180, (а)). sf is changed in memory only.
 func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName string, sf *state.File, save func() error) (*provision.FloatingIP, bool, error) {
 	expected, hasExpected := ExpectedFIP(ctx)
 	consentHooks := fipConsentHooksFrom(ctx)
@@ -3187,6 +3325,8 @@ func LostAddressError(lost *floatingip.LostError, vmID, vmState string) error {
 				"Проверьте 'evo vpc fips' по имени %s и повторите ту же команду: она возьмёт этот адрес, если список подтверждает метку запроса и показывает адрес ни к чему не привязанным; если списка с ним нет, команда сначала спросит — резервировать ли другой адрес, решает человек.", lost.Name),
 			lost)
 	}
+	// The state is the cloud's word, in quotes; none reported is evo's
+	// own words, not a value to quote (Астра #2199).
 	state := i18n.T("its state not reported", "состояние не сообщается")
 	if vmState != "" {
 		state = i18n.Tf("state %s", "состояние %s", strconv.Quote(vmState))
@@ -3199,10 +3339,21 @@ func LostAddressError(lost *floatingip.LostError, vmID, vmState string) error {
 		lost)
 }
 
+// settlePolls is how many polls a floating IP still being created is
+// waited for: Timings.FIPSettleTimeout over FIPPollInterval (12 in
+// production). A count, not a deadline on the wall clock: a slow API or a
+// coarse timer (Windows, CI #283) makes the same polls, each no shorter.
 func (t Timings) settlePolls() int {
 	return max(1, int(t.FIPSettleTimeout/t.FIPPollInterval))
 }
 
+// settledBootFIP waits, up to Timings.settlePolls, for a boot FIP
+// still being created to be free: handed to the VM create in "creating",
+// it made the create fail with 422 «… from current state» (cloud-e2e
+// #121). One not ready in time stays the VM's: created without it, the VM
+// gets it after boot (waitBootFIP), so no second address is reserved. One
+// that failed to create is released, and the VM gets an IP after boot as
+// when none could be reserved (nil).
 func (e *Engine) settledBootFIP(ctx context.Context, fip *provision.FloatingIP, projectID string, releaseOnError ...bool) *provision.FloatingIP {
 	release := true
 	if len(releaseOnError) > 0 {
@@ -3282,6 +3433,13 @@ func (e *Engine) releaseBootFIP(fip *provision.FloatingIP, projectID string) err
 	if fip == nil {
 		return nil
 	}
+	// One still being created cannot be deleted yet (422 «… from current
+	// state»): only that refusal is retried, up to Timings.settlePolls more
+	// tries, rather than left billed (cloud-e2e #121); any other error is
+	// warned of at once. The whole release is bounded too — those polls
+	// and 30 s for the last delete — so a slow API cannot hold the rollback
+	// for minutes. An address still refused then is named in the warning
+	// (and in the MCP answer) to delete by hand.
 	t := e.timings()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(t.settlePolls())*t.FIPPollInterval+30*time.Second)
 	defer cancel()
@@ -4457,6 +4615,13 @@ func checkVMInterfacesFIP(detail *provision.VMDetail, vmID, expectedFIPID string
 	return nil
 }
 
+// VerifyDeployFloatingIP checks an existing deployment VM's interface card
+// and recorded floating IP before TCP 22 probing or SSH connection when
+// rec.VMIP is already recorded. When rec.FloatingIPID is set, it requires a
+// confirmed active/in_use floating IP bound to the VM and present on its
+// primary interface (waiting through creating/attaching within the settle poll
+// budget, cancellation, and D69 bound). Otherwise it stops with API_ERROR and
+// status=partial without reserving another address or mutating state.
 func (e *Engine) VerifyDeployFloatingIP(ctx context.Context, rec *state.DeploymentRecord) error {
 	return e.verifyExistingVMFloatingIP(ctx, rec, true)
 }
@@ -5409,6 +5574,12 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	return acceptIP(ip)
 }
 
+// awaitCreated waits for the VM of a record left creating — a deploy whose
+// bound came while the cloud created it (D69) — to be active, as
+// provisionVM does, before the reuse path gives it a floating IP and SSH:
+// the cloud refuses to attach an address to a VM still being created
+// («1.7 — релиз» on #769). The bound ends the wait as InProgress vm; a VM
+// that failed is recorded as error, as provisionVM records it.
 func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, stateFile *state.File, statePath string) error {
 	t := e.timings()
 	timeout := time.After(t.VMPollTimeout)
@@ -5449,7 +5620,7 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 			switch {
 			case vm.Status == "active" || vm.Status == "running":
 				rec.Status = "provisioned"
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 				if statePath != "" {
 					stateFile.UpsertDeployment(*rec)
 					_ = state.Write(statePath, stateFile)
@@ -5458,12 +5629,13 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 				return nil
 			case provision.VMFailed(vm.Status):
 				rec.Status = "error"
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 				errFailed := e.deployVMFailedError(rec.VMID, vm.Status)
 				if statePath == "" {
 					return errFailed
 				}
 				stateFile.UpsertDeployment(*rec)
+				// As in provisionVM (FB171-4).
 				return e.writeDecided(statePath, stateFile, errFailed)
 			}
 		}
@@ -5476,6 +5648,11 @@ func needsFloatingIP(rec *state.DeploymentRecord) bool {
 	return rec.VMIP == "" && rec.FloatingIPID == "" && rec.VMID != ""
 }
 
+// writeDecided writes sf, whose record a decision of deploy changed, and
+// returns err, the answer of that decision (FB171-4: the deferred atBound
+// keeps it). A write that failed is said in the answer (FB172-6): the
+// state still says the step before, and status and the next deploy go by
+// it — as deploy_apply says «the local state was not updated».
 func (e *Engine) writeDecided(statePath string, sf *state.File, err error) error {
 	e.decided = true
 	werr := state.Write(statePath, sf)
@@ -5497,12 +5674,17 @@ func (e *Engine) writeDecided(statePath string, sf *state.File, err error) error
 	return fmt.Errorf(i18n.T("%w. %s", "%w. %s"), err, note)
 }
 
+// keepUnfinished leaves rec, whose wait for SSH has not ended, among the
+// unfinished deployments (D76): provisioned, unless it is unfinished
+// already or running — a running deployment stays running.
 func keepUnfinished(rec *state.DeploymentRecord) {
 	if !unfinishedStatuses[rec.Status] && rec.Status != "running" {
 		rec.Status = "provisioned"
 	}
 }
 
+// waitForSSH retries SSH connection until the VM is reachable, for the
+// attempts of w left; w counts them (D80).
 func (e *Engine) waitForSSH(ctx context.Context, ip, user, knownHostKey string, w *state.SSHWait) error {
 	e.phase = "ssh"
 	var lastErr error
@@ -5518,11 +5700,15 @@ func (e *Engine) waitForSSH(ctx context.Context, ip, user, knownHostKey string, 
 		}
 		lastErr = err
 		w.Attempts++
+		// A fresh VM's sshd can take minutes: say so once a minute, as the
+		// wait for an active VM does, so it does not look hung (QA r4 Q13).
 		if time.Since(lastReport) >= time.Minute {
 			e.Printer.StepDone(i18n.Tf("waiting for SSH on %s (%s elapsed: %s)", "ожидание SSH на %s (прошло %s: %s)",
 				ip, clock.Since(w.Since).Round(time.Second), errLine(err)))
 			lastReport = time.Now()
 		}
+		// Past the usual few minutes, say once why deploy still waits and
+		// what that may mean (cloud-e2e 16-18.10.2026, register OPS-1).
 		if !noted && clock.Since(w.Since) >= t.SSHSlowNote {
 			e.Printer.Warning(sshSlowText(ip, w.Limit))
 			noted = true
@@ -5532,6 +5718,7 @@ func (e *Engine) waitForSSH(ctx context.Context, ip, user, knownHostKey string, 
 		if isFatalSSHError(err) {
 			return err
 		}
+		// The bound of the deploy (D69): the next deploy waits on.
 		if e.past() {
 			return &InProgress{Phase: "ssh", Detail: errLine(err)}
 		}
@@ -5546,6 +5733,10 @@ func (e *Engine) waitForSSH(ctx context.Context, ip, user, knownHostKey string, 
 		case <-time.After(wait):
 		}
 	}
+	// evo does not reboot or recreate the VM by itself, and what next is
+	// the person's (D80; «Риск · 1.8», R-1, R-23): the VM may be fine and
+	// the network evo runs in let no SSH out, and a repeat of deploy waits
+	// anew. The hint says so and how to tell the two apart.
 	hint := i18n.Tf("What next — the person decides: an agent should ask them and not repeat deploy on its own. "+
 		"The VM stays running and is billed until the person deletes it. "+
 		"First check that SSH gets out of the network evo runs in: nc -vz %s 22 (outbound port 22 is often closed by a corporate firewall, a VPN or an agent's sandbox; then the VM is fine). "+
@@ -5644,12 +5835,20 @@ func (e *Engine) prepareDocker(ctx context.Context, ip, user, hostKey string) er
 	e.Printer.StepDone(i18n.T("Preparing Docker on the VM (a fresh VM takes a few minutes)...",
 		"Подготовка Docker на ВМ (на новой ВМ — несколько минут)..."))
 	var lastErr error
+	// lastOut is the last attempt's output; failOut that of the last one
+	// that failed on its own, before the deadline. The last attempt is
+	// usually cut by the deadline with a line or two printed, and an
+	// earlier one holds the apt or DNS error (cloud-e2e 16.10.2026).
 	var lastOut, failOut string
 	// permanent: the install refused in a way another attempt repeats
 	// (an unsupported OS, no keyring for the official mirror): no retries
 	// until the deadline (break r4, R4-15, R4-17).
 	permanent := false
 	for attempt := 1; ; attempt++ {
+		// The install is a stage on the VM (vmstage, D69 variant C): the
+		// end of this session does not cut apt midway, and a later deploy
+		// reads it; one done for this install is not run again — but by
+		// the next attempt of this call, after Docker was not ready.
 		st, err := e.runStage(ctx, "docker", stageInput(installCmd), installCmd, deadline, attempt > 1)
 		var going *InProgress
 		if stderrors.As(err, &going) {
@@ -5667,6 +5866,10 @@ func (e *Engine) prepareDocker(ctx context.Context, ip, user, hostKey string) er
 				_, err = e.Deployer.Exec(ctx, dockerReadyCmd)
 			}
 			if err == nil {
+				// What the install did on the way ("evo: switching apt to
+				// the official mirror…"): a successful install printed
+				// nothing, and a run could not tell the image's mirror from
+				// the fallback (cloud-e2e 20.10, register v2 IMG-6).
 				for _, l := range installNotes(out.String()) {
 					e.Printer.StepDone(l)
 				}
@@ -5739,6 +5942,9 @@ func (e *Engine) prepareDocker(ctx context.Context, ip, user, hostKey string) er
 	if d := installDiagnosis(failOut + "\n" + lastOut); d != "" {
 		hint = d + "\n" + hint
 	}
+	// The install's own output, and always how the last attempt ended: with
+	// an empty output (a dropped session, sudo refused, a timeout) the
+	// reason is all there is to tell "no DNS" from the rest (QA r4 Q14).
 	reason := i18n.Tf("Last attempt ended with: %s", "Последняя попытка завершилась так: %s", errLine(lastErr))
 	if tail := lastLines(lastOut, 15); tail != "" {
 		hint = i18n.T("Last output of the Docker install:\n", "Последние строки установки Docker:\n") + tail + "\n" + reason + "\n" + hint
@@ -5889,6 +6095,8 @@ func (e *Engine) vmLeftRunning(ctx context.Context, err error, vmID string) erro
 	if !stderrors.Is(ctx.Err(), context.Canceled) && !stderrors.Is(err, context.Canceled) {
 		return err
 	}
+	// A cut create of the VM's floating IP is named with the VM: the
+	// address may be billed too (D107; «Риск», conclusion 180, У1).
 	lost, isLost := floatingip.AsLost(err)
 	var cliErr *clerrors.CLIError
 	if !isLost && stderrors.As(err, &cliErr) && strings.Contains(cliErr.Hint, vmID) {
@@ -6167,6 +6375,8 @@ func (e *Engine) handleInterrupt(sig string, vmID string, nonInteractive bool) (
 
 	if confirm.IsYes(answer) {
 		e.Printer.StepDone(i18n.T("Deleting VM...", "Удаление ВМ..."))
+		// A VM still being created cannot be deleted yet: wait as destroy
+		// does instead of leaving it behind (QA H2).
 		deleteCtx, cancel := context.WithTimeout(context.Background(), e.timings().DeletableWaitTimeout+time.Minute)
 		defer cancel()
 		if err := e.deleteVMWhenDeletable(deleteCtx, vmID, ""); err != nil {
@@ -6226,6 +6436,9 @@ func (e *Engine) WaitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 	return e.confirmHeldFIP(ctx, fip, vmID, projectID)
 }
 
+// ReleaseBootFIP: see CreateBootFIP. The error says the FIP was NOT
+// released and is billed: the MCP answer names it, where the warning would
+// reach only the server's stderr (final audit; Qwen review of PR #89).
 func (e *Engine) ReleaseBootFIP(fip *provision.FloatingIP, projectID string) error {
 	return e.releaseBootFIP(fip, projectID)
 }
@@ -6333,6 +6546,8 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 				}
 			}
 		} else if vm != nil && vm.Status != "" && vm.Status != lastStatus {
+			// The wait says the VM's state when it changes (CLAUDE.md §6,
+			// axis 2), not only that time passes.
 			lastStatus = vm.Status
 			e.Printer.Step(0, 0, i18n.Tf("VM %s: %s, waiting until it is deleted…", "ВМ %s: %s, жду, пока она удалится…", vmID, strconv.Quote(vm.Status)))
 		}

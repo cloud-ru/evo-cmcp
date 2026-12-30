@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
+// Package receipt reads the answer of a create the cloud took (2xx): the
+// receipt is a JSON object that names what was made — the field the
+// specification marks required and scripts/api-contract.json lists in the
+// request's reads. A 2xx without it is no success: the outcome is unknown.
 package receipt
 
 import (
@@ -8,10 +13,13 @@ import (
 	"math"
 	"strings"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// ErrUnusable marks a 2xx whose body is no receipt: an empty or cut body,
+// not an object, or an object without the field that names what was made
+// (Астра, the full audit of 14.11, findings 06 and 07).
 var ErrUnusable = i18n.Err("no receipt", "квитанция отсутствует")
 
 // Field is what a receipt must carry to name what was made: the dotted

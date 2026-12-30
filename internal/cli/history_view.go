@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package cli
@@ -14,15 +15,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	clerrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/history"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/intent"
-	"github.com/cloud-ru/evo-cmcp/internal/output"
-	"github.com/cloud-ru/evo-cmcp/internal/projectscope"
-	"github.com/cloud-ru/evo-cmcp/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -51,6 +52,12 @@ func (e historyEntry) where() string { return strings.TrimSpace(e.ProjectID + " 
 // cell: the lines of one call share the id.
 func (e historyEntry) call() string { return strings.TrimSpace(e.Surface + " " + e.IntentID) }
 
+// renderHistory shows the journal of changes (D43): the full path of the
+// journal — the person's own machine, which the answer names by the base
+// name of the folder only (MCP gives no local path, and the JSON of the
+// CLI is the tool's answer) — then the lines of the window and what is
+// live. The cells are sanitized by the table: a name is the cloud's or a
+// file's text.
 func renderHistory(p *output.Printer, w io.Writer, reg *tools.Registry, text string) error {
 	var a struct {
 		Since     string         `json:"since"`
@@ -100,6 +107,8 @@ func renderHistory(p *output.Printer, w io.Writer, reg *tools.Registry, text str
 			"Живое: ничего — у каждого изменения известен итог, созданное удалено."))
 	} else {
 		fmt.Fprintln(w, i18n.T("Live — may still be in the cloud:", "Живое — может оставаться в облаке:"))
+		// The read that tells an outcome is named as the person runs it:
+		// the command, not the tool (D6).
 		rows := make([][]string, len(a.Live))
 		for i, e := range a.Live {
 			check := e.Check
@@ -198,8 +207,8 @@ func newIntentCmd() *cobra.Command {
 		Use:   "close <id>",
 		Short: i18n.T("Close the local review of one receipt in a terminal", "Закрыть разбор одной локальной квитанции в терминале"),
 		Long: i18n.T(
-			"Close the local diagnostic review of one unchanged receipt in an interactive terminal on Unix (macOS, Linux). On Windows this command returns CONFIG_INVALID without modifying files; Windows support is planned for 1.11.",
-			"Закрывает локальный диагностический разбор одной неизменённой квитанции в интерактивном терминале на Unix (macOS, Linux). На Windows команда возвращает CONFIG_INVALID без изменения файлов; поддержка Windows запланирована на 1.11.",
+			"Close the local diagnostic review of one unchanged receipt in an interactive terminal on Unix (macOS, Linux). On Windows this command returns CONFIG_INVALID without modifying files.",
+			"Закрывает локальный диагностический разбор одной неизменённой квитанции в интерактивном терминале на Unix (macOS, Linux). На Windows команда возвращает CONFIG_INVALID без изменения файлов.",
 		),
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

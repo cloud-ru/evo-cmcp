@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package deployplan
@@ -11,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pricing"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // priceTimeout bounds the price-calculation call of a plan or a preview: a
@@ -63,12 +64,21 @@ func QuoteVM(ctx context.Context, cloud provision.CloudAPI, in PriceInput) (pric
 	if err != nil {
 		return pricing.Estimate{}, priceError(ctx, err)
 	}
+	// A 200 with a zero total is not a price (the API answers 0 for what
+	// it cannot price, e.g. image licences): fall back to the rate card
+	// with the reason (ревью Fable на #80). A free-tier flavor without a
+	// new floating IP does cost 0: that is the price (ревью Fable, A4).
 	if pc.TotalPriceMonth <= 0 && pc.TotalPriceHour <= 0 && !(in.VM.Flavor.FreeTier && !in.PublicIP) {
 		return pricing.Estimate{}, fmt.Errorf("%s", i18n.T("the API answered a zero price", "API ответил нулевой ценой"))
 	}
 	return pricing.FromCalculation(*pc), nil
 }
 
+// QuoteDisk is the price of a disk alone from the price-calculation API of
+// Cloud.ru, asked within priceTimeout: the request carries the disk only
+// (the specification requires total_count alone; a request of disks only
+// answers, api-probe P15). The error says, in the language of the CLI, why
+// there is no price.
 func QuoteDisk(ctx context.Context, cloud provision.CloudAPI, projectID string, d DiskSpec) (pricing.Estimate, error) {
 	switch {
 	case cloud == nil:

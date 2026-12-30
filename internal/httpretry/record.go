@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package httpretry
@@ -14,6 +15,12 @@ import (
 	"sync"
 )
 
+// EnvRecordAnswers names a file each answer of the API that came over the
+// network appends its form to, one JSON line: the request without values,
+// the status and the paths of the body with the kind of each value (release
+// plan 1.9, «Шов записи в транспорте»; step 3 of «Миры из живых ответов»).
+// cloud-e2e sets it; the catalogue of live answers is made from the file
+// (internal/cli/testdata/platform-answers.json). Unset: nothing is written.
 const EnvRecordAnswers = "EVO_RECORD_ANSWERS"
 
 // maxRecordedBody is how much of a body the form is read from: a longer
@@ -29,6 +36,13 @@ type recordedKey struct{}
 // recordMu keeps the lines of the goroutines of one evo whole.
 var recordMu sync.Mutex
 
+// recorded is resp after its form went to the file of EnvRecordAnswers;
+// resp itself when the variable is unset. The body the caller reads is the
+// API's, whole. A file that cannot be written changes nothing of the call.
+// Its first maxRecordedBody bytes are read before the caller gets them: a
+// download (an object of S3) starts after that read («Риск», conclusion
+// 206, remark 2). The host and the segments of the path that are not ids
+// stay in the file (requestForm): it is not to be published (condition У2).
 func recorded(req *http.Request, resp *http.Response) *http.Response {
 	path := os.Getenv(EnvRecordAnswers)
 	if path == "" || resp == nil {
@@ -38,6 +52,7 @@ func recorded(req *http.Request, resp *http.Response) *http.Response {
 	if resp.Body != nil {
 		var err error
 		head, resp.Body, err = peek(resp.Body, maxRecordedBody+1)
+		// A broken body has no form to record (#1746).
 		if err != nil {
 			return resp
 		}
@@ -66,6 +81,9 @@ func recorded(req *http.Request, resp *http.Response) *http.Response {
 	}
 	recordMu.Lock()
 	defer recordMu.Unlock()
+	// The path is the one the variable names, not a file a clone brings;
+	// a link or another file that is not regular in its place is still
+	// not written through (R-67).
 	if st, err := os.Lstat(path); err == nil && !st.Mode().IsRegular() {
 		return resp
 	}
@@ -74,6 +92,8 @@ func recorded(req *http.Request, resp *http.Response) *http.Response {
 		return resp
 	}
 	defer f.Close()
+	// The mode of OpenFile is of a file it creates: a file already there
+	// with a wider one gets 0600 before a line goes in, or no line (#1747).
 	if !private(f) {
 		return resp
 	}
@@ -119,6 +139,10 @@ func recordedBy(req *http.Request, resp *http.Response) *http.Response {
 // idSegment is a segment of a path that is an id: a UUID or a number.
 var idSegment = regexp.MustCompile(`^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9]+)$`)
 
+// requestForm is the address of req without the query and with {id} for
+// each segment of its path that is an id. Another segment — the name of a
+// bucket, of a DNS zone — stays: the generator of the catalogue keeps only
+// the requests of the declared templates (scripts/api-contract.json).
 func requestForm(req *http.Request) string {
 	segs := strings.Split(req.URL.EscapedPath(), "/")
 	for i, s := range segs {

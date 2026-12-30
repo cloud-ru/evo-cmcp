@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package artifact is a client for the Cloud.ru Artifact Registry API
@@ -19,10 +20,10 @@ import (
 	"net/url"
 	"time"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/httpretry"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/pager"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 const defaultBaseURL = "https://ar.api.cloud.ru"
@@ -130,6 +131,20 @@ func (c *Client) doOperation(ctx context.Context, method, path string, query url
 	return &op, nil
 }
 
+// ListRegistries lists registries in the project, every page
+// (ar/openapi.yaml: nextPageToken in the answer, pageToken in the next
+// request). ar_create checks a name against it, so a page left unread
+// let a taken name through (#98).
+//
+// The live API answers a fresh nextPageToken on every page, the last one
+// included, so the token alone never ends the list: ar_list ran into
+// pager.MaxPages after ~10 minutes and ar_create could not check a name
+// (live run 18.10). An empty page ends the list (register AR-4), and so does
+// a page of registries all read before: the live API answers the page after
+// the last one with the same registries and a new token (cloud-e2e 20.10).
+// The answer has no total to tell such a page from a token the server
+// ignored; a repeated token is still an error (pager.All), and evo sends no
+// pageSize, so the pages are of the server's size.
 func (c *Client) ListRegistries(ctx context.Context) ([]map[string]any, error) {
 	var all []map[string]any
 	seen := map[string]bool{}
@@ -170,6 +185,11 @@ func (c *Client) ListRegistries(ctx context.Context) ([]map[string]any, error) {
 		if len(page) == 0 {
 			return "", nil
 		}
+		// The live API answers the page after the last one with the same
+		// registries and a new token (cloud-e2e 20.10, run 39376577446:
+		// one registry in the project, page 2 repeats it). With no total in
+		// the answer a repeated page is the end here, not an incomplete list
+		// (break r4 made it an error and ar_delete lost its registry).
 		if added == 0 {
 			return "", nil
 		}

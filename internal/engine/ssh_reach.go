@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -9,8 +10,8 @@ import (
 	"net"
 	"syscall"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // sshProbeTimeout bounds the probe of port 22 before the question: a share
@@ -19,6 +20,11 @@ import (
 // port 22 out is closed.
 const sshProbeTimeout = PreviewLookupTimeout / 4
 
+// SSHUpload is what deploy needs of the network it runs in (M2, axis 4):
+// it uploads the compose files over SSH from this host, so outbound TCP 22
+// to the VM's public address must be open here — a corporate firewall, a
+// VPN or an agent's sandbox may close it. ip is the VM's address when
+// known.
 func SSHUpload(ip string) string {
 	if ip == "" {
 		return i18n.T("over SSH from this host: needs outbound TCP 22 to the VM's public address",
@@ -28,6 +34,10 @@ func SSHUpload(ip string) string {
 		"по SSH с этого хоста: нужен исходящий TCP 22 к %s", ip)
 }
 
+// ReachSSH probes TCP 22 of ip from this host before the question of an
+// update (M2, axis 1): probed false without SSHDial (a test engine dials
+// nothing), else err nil when port 22 answers. Remembered per address, so
+// the tool's answer and the engine's preview of one call probe once.
 func (e *Engine) ReachSSH(ctx context.Context, ip string) (probed bool, err error) {
 	if ip == "" || e.SSHDial == nil {
 		return false, nil

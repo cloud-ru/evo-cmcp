@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -8,9 +9,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/artifact"
-	"github.com/cloud-ru/evo-cmcp/internal/engine"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/artifact"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // arClient builds an authenticated Artifact Registry client.
@@ -75,6 +76,8 @@ func (s *Registry) planArCreate(ctx context.Context, args map[string]any) (*Plan
 	if err != nil {
 		return nil, err
 	}
+	// A taken name made a second registry, rc 0 (release audit, L-18); it
+	// is refused before the consent, as every other create (D29, FB123-4).
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		return namedResources(cli.ListRegistries(ctx))
 	}

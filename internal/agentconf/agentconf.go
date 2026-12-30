@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package agentconf edits the files 'evo agent setup' writes for an AI
@@ -16,7 +17,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // Field is one key of an entry, in the order the file shows them. Value is

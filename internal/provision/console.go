@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package provision
@@ -8,11 +9,21 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// consoleFields are the fields of a VM — its card, an item of the list of
+// VMs, the answer of PUT, rebuild and create — that hold its console: access
+// to the VM. No type evo reads a VM into keeps them
+// (TestConsoleFieldsAreNotRead), and hideConsole drops their values from
+// every body evo does not parse (D110; «Риск», conclusions 204, 229, 240).
+// A new field with the same meaning goes here.
 var consoleFields = []string{"vnc_url", "vnc_ws", "remote_console_url", "remote_console_ws", "remote_console_protocol"}
 
+// consoleKey finds a console field as a key, in any case, plain or inside
+// JSON escaped into a string any number of times (`\"vnc_url\": …`):
+// group 1 holds the backslashes before its quote. Around the colon JSON
+// whitespace may stand as is or escaped (\n, \r, \t; Астра #1946).
 var consoleKey = regexp.MustCompile(`(?i)(\\*)"(?:` + strings.Join(consoleFields, "|") + `)\\*"` + jsonSpace + `:` + jsonSpace)
 
 // jsonSpace is JSON whitespace, as is or escaped at any depth.
@@ -29,6 +40,16 @@ var consolePlain = regexp.MustCompile(`(?i)\b((?:` + strings.Join(consoleFields,
 // hiddenValue replaces the value of a console field.
 const hiddenValue = "hidden"
 
+// hideConsole returns body with the value of every console field replaced,
+// as JSON or as text outside it (consolePlain): it is for bodies evo puts into an error unparsed — a refusal of
+// the platform, an answer of an unknown shape — which may be cut at
+// maxErrorBody inside a value or not be JSON at all. A value cut short is
+// hidden up to the end of the body.
+//
+// Fail-closed (release plan 1.9; Астра #1945, #1946): a body that still
+// names a console field with a value evo did not hide — an escape deeper
+// than escapeDepth reads, the name in \u escapes or in free text — is
+// withheld whole (consoleBodyWithheld).
 func hideConsole(body []byte) string {
 	s := hideConsoleValues(string(body))
 	if consoleLeft(s) {
@@ -77,6 +98,10 @@ func consoleLeft(s string) bool {
 	return false
 }
 
+// unescapeU reads every \uXXXX escape of s, at any depth, as its rune:
+// the run of backslashes before the u goes with it — escaped twice the
+// escape is \\u005f, and a backslash left before the rune would split the
+// name («Риск», conclusion 248, У1).
 func unescapeU(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -180,6 +205,9 @@ func valueEnd(s string, i, depth int) int {
 		}
 		return len(s)
 	}
+	// Anything else — a number, null, an object — ends at a comma or a
+	// closing bracket outside the brackets it opens and outside its
+	// strings («Риск», conclusion 244, residual 4).
 	level := 0
 	for j := i; j < len(s); j++ {
 		if s[j] == '"' && isQuote(s, i, j, depth) {

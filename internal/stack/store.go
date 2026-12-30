@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 // Package stack is a crank-driven, disk-persisted orchestrator for multi-resource
@@ -30,9 +31,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // --- Manifest (desired state) ---
@@ -136,8 +137,12 @@ type VMSpec struct {
 	Name    string `json:"name"`
 	Private bool   `json:"private,omitempty"` // no public IP → regular interface (NLB target)
 	Flavor  string `json:"flavor,omitempty"`
-	Image   string `json:"image,omitempty"`
-	Zone    string `json:"zone,omitempty"`
+	// Image and Zone: a name or UUID each; stack_plan resolves them to
+	// UUIDs (default: the server's CLOUDRU_IMAGE_ID and CLOUDRU_REGION).
+	// Without them every stack with a VM failed on its vm step, after the
+	// earlier steps were created (release audit, L-36).
+	Image string `json:"image,omitempty"`
+	Zone  string `json:"zone,omitempty"`
 }
 
 type NLBSpec struct {
@@ -205,11 +210,18 @@ type Step struct {
 	// IntentID binds a network create step to the local intent receipt opened
 	// when its write was sent, so stack_destroy can reliably match doctor or
 	// direct delete outcomes back to this step across restarts.
-	IntentID     string    `json:"intent_id,omitempty"`
+	IntentID string `json:"intent_id,omitempty"`
+	// Missing counts the cranks that did not find the step's resource by
+	// its id while the step waits, since MissingSince, the first of them; a
+	// read that finds it resets both. A read right after a create may lag,
+	// so a miss is not the resource gone (Астра, #1829, #1830).
 	Missing      int       `json:"missing,omitempty"`
 	MissingSince time.Time `json:"missing_since,omitzero"`
 	Detail       string    `json:"detail,omitempty"`
-	Reason       string    `json:"reason,omitempty"`
+	// Reason is the class of what ended the step in error, a code of
+	// internal/errors (the reason its tool answered, or the cloud's
+	// failure): stack_status names it in error_reasons (G140-5).
+	Reason string `json:"reason,omitempty"`
 	// Interrupted marks a create cut off by a cancelled call: it may have
 	// reached the cloud, so the next crank looks for the resource before
 	// creating it again.
@@ -285,9 +297,12 @@ func (j *Job) DeleteMarkerSteps() (steps, warnings []string) {
 }
 
 type Job struct {
-	ID        string   `json:"id"`
-	Manifest  Manifest `json:"manifest"`
-	Status    string   `json:"status"` // running|done|error|destroying|destroyed
+	ID       string   `json:"id"`
+	Manifest Manifest `json:"manifest"`
+	Status   string   `json:"status"` // running|done|error|destroying|destroyed
+	// passwords are the VM passwords evo made in this crank, by step: the
+	// answer of the crank shows them once (Compact), the job file never
+	// holds them (FB121-7).
 	passwords map[string]string
 	// VMAccess maps VM steps to the receipts recovered by later polls.
 	VMAccess map[string]VMAccess `json:"vm_access,omitempty"`
@@ -311,12 +326,21 @@ type Job struct {
 	CleanupState map[string]StepCleanupState `json:"cleanup_state,omitempty"`
 }
 
+// Teardown states of a job. StatusDeleting: a stack_destroy deleted what
+// it could and the cloud is still deleting the steps in Deleting; the job
+// holds resources until a destroy finds them gone. StatusCleanupPending: the
+// primary resources were deleted, but residual cleanup (such as retained or
+// unverified floating IPs) remains pending. StatusDestroyed: all of them are
+// gone. Jobs saved by 1.8.0-rc.1 and earlier say destroyed with Deleting not
+// empty: that is StatusDeleting (D96).
 const (
 	StatusDeleting       = "deleting"
 	StatusCleanupPending = "cleanup_pending"
 	StatusDestroyed      = "destroyed"
 )
 
+// TeardownStatus is the status a stack_destroy leaves: destroyed only when
+// nothing is still being deleted and no cleanup remains pending (axis 3 of CLAUDE.md §6).
 func TeardownStatus(deleting, cleanupPending []string) string {
 	if len(deleting) > 0 {
 		return StatusDeleting
@@ -483,6 +507,10 @@ func (st *Step) MayHaveCreated() bool {
 	return false
 }
 
+// SecretHolders are the jobs, other than excludeID, not destroyed, whose
+// secret step for path may have made it: a second stack with the path would
+// take that secret over, and its destroy would delete it (Grok live run on
+// 1.3.0, G130-24; D41).
 func SecretHolders(path, excludeID string) []string {
 	dir, err := jobsDir()
 	if err != nil {
@@ -616,6 +644,11 @@ func (j *Job) save(durable bool) error {
 // redactedValue replaces a secret value or object body on disk.
 const redactedValue = "<redacted: not kept on disk after the step>"
 
+// HiddenArgs are, by the tool of a step, the argument whose value evo
+// does not keep on disk once the step is done and does not show in the
+// question of stack_apply: a secret's value, and an object's body, which
+// may be a .env with a key («Риск», conclusion 213). One declaration for
+// both.
 var HiddenArgs = map[string]string{"secret_create": "value", "s3_put": "content"}
 
 // redactSpent drops the value of every secret and the body of every S3
@@ -1064,6 +1097,9 @@ func (j *Job) Compact(personal bool, owner string) map[string]any {
 			pending = append(pending, s.Key)
 		}
 	}
+	// The status through the teardown state, as stack_destroy reads it: a
+	// job saved by rc.1 as destroyed with deletions in progress is deleting
+	// (D96; delta audit Fable 1.8.0, FB180-15).
 	status := j.Status
 	if j.DeletionsPending() {
 		if j.CleanupStillPending() && len(j.Deleting) == 0 {
@@ -1118,6 +1154,12 @@ func (j *Job) Compact(personal bool, owner string) map[string]any {
 		out["delete_marker_steps"] = dmSteps
 		out["warnings"] = dmWarnings
 	}
+	// What a step met and how many creates it used: a step that stays
+	// pending or ends in error says why (G130-04, D41) in details, as text;
+	// one in error also says the class of what ended it in error_reasons,
+	// so an agent tells what it can fix without reading the text (G140-5). Not "reason": that key is the
+	// error answer's (TestParity_ErrorReasonEqualsTool), and this answer is
+	// a status.
 	details, attempts, reasons := map[string]string{}, map[string]int{}, map[string]string{}
 	for _, s := range j.Steps {
 		if s.Detail != "" && s.Status != "done" {

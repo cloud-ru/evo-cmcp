@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package mcp
@@ -8,15 +9,17 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
-	"github.com/cloud-ru/evo-cmcp/internal/kubetools"
-	"github.com/cloud-ru/evo-cmcp/internal/secretsent"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/kubetools"
+	"github.com/shatim-ops/evo-cli/internal/netguard"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 // kubectl and helm run on the MCP server's host. Over HTTP their arguments
@@ -54,6 +57,9 @@ var kubectlHTTPDeniedFlags = map[string]bool{
 	// create secret tls --cert/--key read a PEM pair from the host;
 	// debug --custom reads a container spec from a host file.
 	"cert": true, "key": true, "ca-cert": true, "custom": true,
+	// --kuberc reads a preferences file of the host: its errors tell
+	// whether a path exists, and its aliases and flag defaults would act
+	// on the call after this check (release audit, R-05).
 	"kuberc": true,
 }
 
@@ -125,12 +131,17 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 				return fmt.Errorf("k8s_kubectl %s: evo flag %s (word %d) is not a kubectl flag; omit %s from args", w.where, fl.Label(), i+1, fl.Label())
 			}
 			if kubectlHTTPDeniedFlags[name] || strings.Contains(name, "file") || strings.HasSuffix(name, "-dir") {
+				// A name of the closed list is named; one refused by its
+				// shape ("…file", "…-dir") is any text typed, so the flag
+				// is named by its place (Астра, #2369).
 				if !kubectlHTTPDeniedFlags[name] {
 					return fmt.Errorf("k8s_kubectl %s: flag in word %d is not allowed: it reaches the MCP server's own files or credentials (use k8s_apply for manifests)", w.where, i+1)
 				}
 				return fmt.Errorf("k8s_kubectl %s: flag %s is not allowed (word %d): it reaches the MCP server's own files or credentials (use k8s_apply for manifests)", w.where, fl.Label(), i+1)
 			}
 			if name == "edit" {
+				// create --edit opens the object in an editor on the host
+				// before creating it (REL-5).
 				return fmt.Errorf("k8s_kubectl %s: flag %s is not allowed (word %d): it runs an editor on the MCP server's host; omit %s", w.where, fl.Label(), i+1, fl.Label())
 			}
 			if kubectlHTTPVerbosityFlags[name] {
@@ -158,9 +169,9 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 				template = true // without -o it means -o go-template
 			case "list":
 				list = true
-			case "raw":
+			case "raw", "flatten":
 				if !allowSecrets {
-					return fmt.Errorf("k8s_kubectl %s: --raw is disabled (word %d, it can read Secret objects); %s to enable it", w.where, i+1, w.restart)
+					return fmt.Errorf("k8s_kubectl %s: --%s is disabled (word %d, it can expose credentials); %s to enable it", w.where, name, i+1, w.restart)
 				}
 			case "resolve":
 				if !allowSecrets {
@@ -178,6 +189,9 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 		}
 		return fmt.Errorf("k8s_kubectl %s: word %d is not a built-in kubectl command allowed in this mode (plugins, cp, port-forward, proxy, edit and kustomize run on the MCP server's host); put the command first, flags after it", w.where, verbWord)
 	}
+	// "apply edit-last-applied" opens an editor on the host, as edit does
+	// (release audit, REL-5). Any position: a flag value before it lands
+	// in resources too.
 	if verb == "apply" && slices.Contains(resources, "edit-last-applied") {
 		return fmt.Errorf("k8s_kubectl apply edit-last-applied is not allowed %s: it runs an editor on the MCP server's host, as edit does; use apply set-last-applied or k8s_apply", w.where)
 	}
@@ -274,11 +288,17 @@ func helmHTTPCheck(ctx context.Context, args map[string]any) error {
 		local = true
 	}
 	if local {
+		// The chart is not repeated: a value with ":" may be
+		// user:pass@host (#2356).
 		return fmt.Errorf("k8s_helm over HTTP: chart is a path on the MCP server; use repo/name with repo_url, or an oci:// / https:// chart")
 	}
 	return nil
 }
 
+// publicURL accepts an https or oci URL whose host resolves only to public
+// unicast addresses. A refusal names the host at most, never the URL: it
+// may carry user:pass, and "user:pass@host" parses with "user" as its
+// scheme (#2356).
 func publicURL(ctx context.Context, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -300,23 +320,13 @@ func publicURL(ctx context.Context, raw string) error {
 			return fmt.Errorf(i18n.T("resolve %s: %w", "разрешение адреса %s: %w"), host, err)
 		}
 	}
+	if len(ips) == 0 {
+		return stderrors.New("the host has no public address")
+	}
 	for _, ip := range ips {
-		if !publicIP(ip) {
-			return fmt.Errorf("%s resolves to %s, a loopback, private or link-local address", host, ip)
+		if addr, ok := netip.AddrFromSlice(ip); !ok || !netguard.Public(addr) {
+			return fmt.Errorf("%s resolves to %s, a loopback, private or other non-public address", host, ip)
 		}
 	}
 	return nil
-}
-
-// publicIP reports whether ip is a global unicast address outside private,
-// shared (100.64/10, CGNAT) and link-local ranges.
-func publicIP(ip net.IP) bool {
-	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || !ip.IsGlobalUnicast() {
-		return false
-	}
-	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1]&0xc0 == 64 {
-		return false
-	}
-	return true
 }

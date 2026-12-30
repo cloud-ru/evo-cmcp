@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package tools
@@ -6,10 +7,16 @@ package tools
 import (
 	"strings"
 
-	clierrors "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// notInCatalogue is the refusal of a value the catalogue answered a list of
+// without it (D54, #543, option A; the class of D50): the call would fail
+// after the question, so it is NOT_FOUND before it, naming what there is
+// and the read tool that lists it. Only a list that was read and names
+// something decides: no value, no list, an empty one — nil, the call goes
+// as before. A leading "v" is not a difference ("1.34.6" is "v1.34.6").
 func notInCatalogue(what, value string, known []string, listTool string) error {
 	if value == "" || len(known) == 0 {
 		return nil

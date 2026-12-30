@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package compose
@@ -12,8 +13,8 @@ import (
 	"strconv"
 	"strings"
 
-	clierr "github.com/cloud-ru/evo-cmcp/internal/errors"
-	"github.com/cloud-ru/evo-cmcp/internal/i18n"
+	clierr "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"gopkg.in/yaml.v3"
 )
 
@@ -550,6 +551,10 @@ func notUploaded() string {
 	return i18n.T("deploy uploads only the compose file", "deploy загружает только compose-файл")
 }
 
+// localOnly warns about what a service takes from this machine and the VM
+// will not have (guide §5): a build context, env files, bind mounts of
+// relative or home paths. An absolute bind source names a path on the VM
+// (/var/run/docker.sock) and is left alone.
 func localOnly(svc map[string]interface{}) []string {
 	var warnings []string
 	if _, ok := svc["build"]; ok {

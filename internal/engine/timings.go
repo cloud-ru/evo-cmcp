@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package engine
@@ -6,7 +7,7 @@ package engine
 import (
 	"time"
 
-	"github.com/cloud-ru/evo-cmcp/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/config"
 )
 
 // Production waits used by Deploy and Destroy. Engine.Timings overrides them per field.
@@ -19,7 +20,7 @@ const (
 	fipRetryInterval      = 10 * time.Second
 	fipLookupInterval     = 2 * time.Second // after Ctrl-C: short, before a second Ctrl-C
 	fipPollInterval       = 5 * time.Second
-	fipSettleTimeout      = time.Minute
+	fipSettleTimeout      = time.Minute // a FIP still being created, before the VM create and its release (cloud-e2e #121)
 	sshRetryInterval      = 5 * time.Second
 	verifySettleDelay     = 2 * time.Second
 	verifyTimeout         = 10 * time.Second
@@ -28,7 +29,7 @@ const (
 	dockerWaitTimeout     = 15 * time.Minute // cloud-init, then the image mirror and, when it fails, the official one
 	sshSlowNote           = 5 * time.Minute  // a new VM usually answers SSH in 2-5 minutes
 	destroyPollInterval   = 3 * time.Second
-	destroyPollTimeout    = 2 * time.Minute
+	destroyPollTimeout    = 2 * time.Minute  // unconfirmed is a partial destroy to re-run (release audit, A-005)
 	deletableWaitTimeout  = 10 * time.Minute // a VM still "creating" cannot be deleted yet
 	deletablePollInterval = 10 * time.Second
 	statusRefreshTimeout  = 8 * time.Second // status answers even when Cloud.ru does not
