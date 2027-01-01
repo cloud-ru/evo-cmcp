@@ -40,17 +40,17 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 Обе ссылки подключают все группы инструментов (`--toolsets all`).
 Редактор должен видеть команду `evo` в `PATH`.
 
-## Что сейчас можно (v1.11.0, 30.12.2026)
+## Что сейчас можно (v1.11.1, 31.12.2026)
 
 **Три новых сервиса в одном бинаре.** В версии 1.11.0 число встроенных
 инструментов выросло со 182 до 205. Теперь они объединены в 28 групп.
 После `evo login` можно сразу работать с тремя сервисами через
-[встроенный шлюз](docs/mcp.md#cnapp-workflow-studio-и-evolution-repo).
+[встроенный шлюз](docs/mcp.md#evolution-protection-platform-workflow-studio-и-evolution-repo).
 Отдельный каталог модулей не нужен.
 
 | Сервис | Что можно сделать | С чего начать |
 |---|---|---|
-| Cloud.ru Evolution CNAPP | Посмотреть находки, ресурсы и исключения проекта | `evo cnapp finding-list` |
+| Cloud.ru Evolution Protection Platform | Посмотреть находки, ресурсы и исключения проекта | `evo cnapp finding-list` |
 | Workflow Studio | Управлять приложениями, запускать пайплайны и следить за их выполнением | `evo wf pipeline-list` |
 | Evolution Repo | Просматривать, создавать и удалять Git-репозитории | `evo repo git-list` |
 
@@ -101,7 +101,7 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 - Браузер, kubectl и Helm получают только разрешённые переменные окружения.
   Значения прокси с `@` исключаются. В предупреждении evo выводит только имя переменной.
 
-[Анонс выпуска 1.11.0](docs/release-notes/v1.11.0.md) ·
+[Анонс выпуска 1.11.1](docs/release-notes/v1.11.1.md) ·
 [Миграция в CHANGELOG](CHANGELOG.md#миграция)
 
 **Ресурсы облака.** Виртуальные машины, диски, образы и продукты
@@ -226,7 +226,7 @@ evo version
 Скрипт ставит последний стабильный релиз, проверяет sha256 архива и, если
 установлен `cosign`, подпись релиза, и кладёт бинарь в `~/.local/bin` (под
 root — в `/usr/local/bin`). Конкретная версия —
-`CLOUDRU_VM_VERSION=v1.11.0` перед `sh` (см. [install.md](docs/install.md)).
+`CLOUDRU_VM_VERSION=v1.11.1` перед `sh` (см. [install.md](docs/install.md)).
 
 Windows: скачайте `evo_<версия>_windows_amd64.zip` (или `arm64`) из
 [Releases](https://github.com/cloud-ru/evo-cmcp/releases), распакуйте `evo.exe`
@@ -392,7 +392,7 @@ HTTP-режим, Docker-образ, отбор групп инструменто
 | `secret`, `cert` | Secret Manager; TLS-сертификаты Certificate Manager, в том числе Let's Encrypt |
 | `dns`, `lb`, `tg`, `snat` | зоны и записи DNS, балансировщики нагрузки и их группы целей, SNAT-шлюзы |
 | `ar`, `ca` | реестры Artifact Registry; приложения Container Apps |
-| `cnapp` | находки, ресурсы и исключения CNAPP (только чтение) |
+| `cnapp` | находки, ресурсы и исключения Evolution Protection Platform (только чтение) |
 | `wf` | приложения, пайплайны и запуски Workflow Studio |
 | `repo` | Git-репозитории Evolution Repo |
 | `stack` | стек ресурсов по одному манифесту: план с ценой, применение, ход, удаление |
